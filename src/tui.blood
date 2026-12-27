@@ -1323,14 +1323,19 @@ pub fn run_interactive_status(opts: RenderOpts) needs { std.sys.Fs, std.sys.Env,
         }
         let Some(st) = st_opt else { return }
 
+        let (w, _) = tui_term_size()
         let mode_pill: str = if live_auto {
             pill_done(color, "● LIVE 2s")
         } else {
             pill_preview(color, "PAUSED")
         }
+        let footer_txt: str = truncate_visible(
+            "  ${mode_pill}  ${dim(color, "#${sample_n} (${last_ms} ms) · p pause · r refresh · Esc back")}",
+            w,
+        )
         let out: str = "\x1b[H"
-        out.push(render_status_dashboard(st, opts))
-        out.push("\n  ${mode_pill}  ${dim(color, "sample #${sample_n} (${last_ms} ms)  ·  p pause/resume  ·  r refresh  ·  Esc / q back")}\n")
+        out.push(render_status_dashboard_width(st, opts, w))
+        out.push("\n${footer_txt}\n")
         out.push("\x1b[J")
         raw_write(out)?
 
@@ -1342,9 +1347,13 @@ pub fn run_interactive_status(opts: RenderOpts) needs { std.sys.Fs, std.sys.Env,
         match key_opt {
             .None => {
                 // Auto-refresh smoothly IN PLACE (no blank loading screen flash!)
+                let pulse_f: str = truncate_visible(
+                    "  ${pill_readonly(color, "⠋ SAMPLING")}  ${dim(color, "updating live metrics... · p pause · Esc back")}",
+                    w,
+                )
                 let pulse_line: str = "\x1b[H"
-                pulse_line.push(render_status_dashboard(st, opts))
-                pulse_line.push("\n  ${pill_readonly(color, "⠋ SAMPLING")}  ${dim(color, "updating live metrics...  ·  p pause  ·  Esc / q back")}\n")
+                pulse_line.push(render_status_dashboard_width(st, opts, w))
+                pulse_line.push("\n${pulse_f}\n")
                 pulse_line.push("\x1b[J")
                 raw_write(pulse_line)?
                 let t0: u64 = std.sys.Clock.now()
@@ -1357,9 +1366,13 @@ pub fn run_interactive_status(opts: RenderOpts) needs { std.sys.Fs, std.sys.Env,
                 live_auto = !live_auto
             },
             .Some(.Char { ch }) if ch == 'r' || ch == 'R' => {
+                let pulse_f: str = truncate_visible(
+                    "  ${pill_readonly(color, "⠋ SAMPLING")}  ${dim(color, "refreshing now...")}",
+                    w,
+                )
                 let pulse_line: str = "\x1b[H"
-                pulse_line.push(render_status_dashboard(st, opts))
-                pulse_line.push("\n  ${pill_readonly(color, "⠋ SAMPLING")}  ${dim(color, "refreshing now...")}\n")
+                pulse_line.push(render_status_dashboard_width(st, opts, w))
+                pulse_line.push("\n${pulse_f}\n")
                 pulse_line.push("\x1b[J")
                 raw_write(pulse_line)?
                 let t0: u64 = std.sys.Clock.now()

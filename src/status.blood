@@ -838,9 +838,13 @@ pub fn collect_system_status() -> SystemStatus needs { std.sys.Fs, std.sys.Env, 
 /// Renders the visual system health dashboard as a Blood Crimson & Rounded Card
 /// (all fields sanitized, severity-colored bars, CPU >100% preserved).
 pub fn render_status_dashboard(st: SystemStatus, opts: RenderOpts) -> str {
+    render_status_dashboard_width(st, opts, 74)
+}
+
+/// Renders the visual system health dashboard sized dynamically to `w` columns.
+pub fn render_status_dashboard_width(st: SystemStatus, opts: RenderOpts, w: u64) -> str {
     let binary: bool = opts.binary
     let color: bool = opts.color
-    let w: u64 = 74
     let out: str = ""
     let score_txt: str = "${st.health_score}"
     let score_colored: str = if st.health_score >= 85 { green(color, "● ${score_txt}") }
