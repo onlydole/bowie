@@ -166,7 +166,7 @@ Every command supports `--json`, `--no-color`, and `--binary` (IEC `KiB`/`MiB`/`
 Requires the [Blood](https://github.com/anomalyco/blood) compiler (`0.0.25`+):
 
 ```bash
-git clone https://github.com/Onlydole/bowie.git
+git clone https://github.com/onlydole/bowie.git
 cd bowie
 make install
 ```
