@@ -246,15 +246,37 @@ pub fn tui_confirm_modal(spec: ConfirmModalSpec, color: bool) -> bool needs { st
     }
 }
 
-/// Interactive raw-mode paginated checklist with arrow keys, `Space` toggle, live total
-/// reclaimable bytes, and an explicit confirmation modal before proceeding.
+/// Outcome returned from an interactive checklist screen.
+@derive(std.Eq, std.Show, Copy)
+pub enum ChecklistAction {
+    Proceed,
+    Rescan,
+    Cancel,
+}
+
+/// Outcome returned from a scrollable result/inspection screen.
+@derive(std.Eq, std.Show, Copy)
+pub enum ResultAction {
+    Back,
+    Rescan,
+}
+
+/// Outcome returned from the interactive application picker.
+pub enum AppPickAction {
+    Picked { app: InstalledApp },
+    Rescan,
+    Cancel,
+}
+
+/// Interactive raw-mode paginated checklist with arrow keys, `Space` toggle, `r` rescan,
+/// live total reclaimable bytes, and an explicit confirmation modal before proceeding.
 pub fn tui_checklist(
     spec: ChecklistSpec,
     items: [ChecklistItem],
     mut selected: Vec<bool>,
     opts: RenderOpts,
-) -> bool needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
-    if items.is_empty() { return false }
+) -> ChecklistAction needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    if items.is_empty() { return .Cancel }
     let color: bool = opts.color
     let binary: bool = opts.binary
     let cursor: u64 = 0
@@ -324,9 +346,9 @@ pub fn tui_checklist(
             out.push(card_line(dim(color, "${range_info}${cur_det}"), w, color))
         }
         let keys_hint: str = if spec.allow_select_all {
-            "↑/↓ move  ·  Space toggle  ·  a all  ·  n none  ·  Enter review  ·  Esc back"
+            "↑/↓ move · Space toggle · a all · n none · r rescan · Enter review · Esc back"
         } else {
-            "↑/↓ move  ·  Space toggle  ·  n none  ·  Enter review  ·  Esc back"
+            "↑/↓ move · Space toggle · n none · r rescan · Enter review · Esc back"
         }
         out.push(card_line(dim(color, keys_hint), w, color))
         out.push(card_bottom(w, color))
@@ -384,10 +406,11 @@ pub fn tui_checklist(
                     preview_lines: previews,
                     extra_count: extra,
                 }, color)?
-                if confirmed { return true }
+                if confirmed { return .Proceed }
             },
-            .Esc | .CtrlC | .Eof => return false,
-            .Char { ch } if ch == 'q' || ch == 'Q' => return false,
+            .Char { ch } if ch == 'r' || ch == 'R' => return .Rescan,
+            .Esc | .CtrlC | .Eof => return .Cancel,
+            .Char { ch } if ch == 'q' || ch == 'Q' => return .Cancel,
             _ => (),
         }
     }
@@ -414,7 +437,8 @@ pub struct ResultScreen {
 }
 
 /// Displays a full-screen scrollable result or read-only inspection screen in raw mode.
-pub fn tui_result_screen(screen: ResultScreen, color: bool) needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+/// Returns `.Rescan` if the user presses `r`, otherwise `.Back`.
+pub fn tui_result_screen(screen: ResultScreen, color: bool) -> ResultAction needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
     let cursor: u64 = 0
     let scroll: u64 = 0
     loop {
@@ -464,9 +488,9 @@ pub fn tui_result_screen(screen: ResultScreen, color: bool) needs { std.sys.Stdi
         out.push(card_divider(w, color))
         out.push(card_line(dim(color, screen.footer_note), w, color))
         let nav: str = if screen.rows.len() > 1 {
-            "↑/↓ scroll  ·  Enter / Esc / q back"
+            "↑/↓ scroll  ·  r rescan  ·  Enter / Esc / q back"
         } else {
-            "Enter / Esc / q back"
+            "r rescan  ·  Enter / Esc / q back"
         }
         out.push(card_line(dim(color, nav), w, color))
         out.push(card_bottom(w, color))
@@ -485,8 +509,9 @@ pub fn tui_result_screen(screen: ResultScreen, color: bool) needs { std.sys.Stdi
             .Char { ch } if ch == 'j' => if !screen.rows.is_empty() {
                 cursor = if cursor + 1 >= screen.rows.len() { 0 } else { cursor + 1 }
             },
-            .Enter | .Esc | .CtrlC | .Eof => return,
-            .Char { ch } if ch == 'q' || ch == 'Q' => return,
+            .Char { ch } if ch == 'r' || ch == 'R' => return .Rescan,
+            .Enter | .Esc | .CtrlC | .Eof => return .Back,
+            .Char { ch } if ch == 'q' || ch == 'Q' => return .Back,
             _ => (),
         }
     }
@@ -657,7 +682,8 @@ pub fn tui_home_menu(version: str, color: bool, mut cursor_ref: u64) -> Option<s
 }
 
 /// Interactive raw-mode arrow-key disk explorer for `bowie analyze`.
-/// `↑/↓` move, `Enter/→` open directory, `←/Backspace` parent dir, `d` move highlighted item to Trash, `r` rescan, `Esc/q` exit.
+/// Backed by `SessionCache` (in-session tree memoization + mtime-validated persistent disk cache)
+/// so drilling down (`Enter/→`) and navigating up (`←/Backspace`) are instantaneous!
 pub fn run_interactive_analyze(
     start_path: str,
     home: str,
@@ -666,15 +692,21 @@ pub fn run_interactive_analyze(
     top_n: u64,
     opts: RenderOpts,
     mut logger: OpLogger,
+    mut sess: SessionCache,
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let binary: bool = opts.binary
     let color: bool = opts.color
     let current: str = bowie.safety.normalize_lexical_path(start_path)
-    tui_draw_loading("bowie analyze", "Scanning ${shorten_home(current, home)}...", color)?
-    let rep: AnalyzeReport = analyze_path(current, ignore_list, top_n, 10_000_000)
+    let now_s: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+    if !sess.analyze_reports.contains_str(current) {
+        tui_draw_loading("bowie analyze", "Scanning ${shorten_home(current, home)} (caching subtrees)...", color)?
+    }
+    let t0: u64 = std.sys.Clock.now()
+    let rep: AnalyzeReport = analyze_path_cached(current, ignore_list, top_n, 10_000_000, now_s, true, mut sess.analyze_reports, mut sess.disk)
+    let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000
     let cursor: u64 = 0
     let scroll: u64 = 0
-    let toast: str = ""
+    let toast: str = if elapsed_ms < 25 { green(color, "⚡ instant (${elapsed_ms} ms from cache)") } else { dim(color, "scanned in ${elapsed_ms} ms · subtrees cached for instant browsing") }
 
     loop {
         let (w, term_rows) = tui_term_size()
@@ -752,8 +784,14 @@ pub fn run_interactive_analyze(
                 let entry: AnalyzeEntry = rep.entries[cursor].clone()
                 if entry.is_dir {
                     current = entry.path
-                    tui_draw_loading("bowie analyze", "Scanning ${shorten_home(current, home)}...", color)?
-                    rep = analyze_path(current, ignore_list, top_n, 10_000_000)
+                    let ns: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+                    if !sess.analyze_reports.contains_str(current) {
+                        tui_draw_loading("bowie analyze", "Scanning ${shorten_home(current, home)}...", color)?
+                    }
+                    let t1: u64 = std.sys.Clock.now()
+                    rep = analyze_path_cached(current, ignore_list, top_n, 10_000_000, ns, true, mut sess.analyze_reports, mut sess.disk)
+                    let ms1: u64 = (std.sys.Clock.now() - t1) / 1_000_000
+                    if ms1 < 25 { toast = green(color, "⚡ cached (${ms1} ms)") }
                     cursor = 0
                     scroll = 0
                 } else {
@@ -764,15 +802,26 @@ pub fn run_interactive_analyze(
                 let par: str = path_dirname(current)
                 if par != current {
                     current = par
-                    tui_draw_loading("bowie analyze", "Scanning ${shorten_home(current, home)}...", color)?
-                    rep = analyze_path(current, ignore_list, top_n, 10_000_000)
+                    let ns: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+                    if !sess.analyze_reports.contains_str(current) {
+                        tui_draw_loading("bowie analyze", "Scanning ${shorten_home(current, home)}...", color)?
+                    }
+                    let t1: u64 = std.sys.Clock.now()
+                    rep = analyze_path_cached(current, ignore_list, top_n, 10_000_000, ns, true, mut sess.analyze_reports, mut sess.disk)
+                    let ms1: u64 = (std.sys.Clock.now() - t1) / 1_000_000
+                    if ms1 < 25 { toast = green(color, "⚡ cached (${ms1} ms)") }
                     cursor = 0
                     scroll = 0
                 }
             },
             .Char { ch } if ch == 'r' || ch == 'R' => {
-                tui_draw_loading("bowie analyze", "Rescanning ${shorten_home(current, home)}...", color)?
-                rep = analyze_path(current, ignore_list, top_n, 10_000_000)
+                session_invalidate_path(mut sess, current)
+                let ns: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+                tui_draw_loading("bowie analyze", "Rescanning ${shorten_home(current, home)} from disk...", color)?
+                let t1: u64 = std.sys.Clock.now()
+                rep = analyze_path_cached(current, ignore_list, top_n, 10_000_000, ns, true, mut sess.analyze_reports, mut sess.disk)
+                let ms1: u64 = (std.sys.Clock.now() - t1) / 1_000_000
+                toast = dim(color, "Rescanned in ${ms1} ms")
             },
             .Char { ch } if ch == 'd' || ch == 'D' => if !rep.entries.is_empty() {
                 let target: AnalyzeEntry = rep.entries[cursor].clone()
@@ -812,8 +861,10 @@ pub fn run_interactive_analyze(
                             match dres {
                                 .Ok(o) => {
                                     logger.record(o.action, o.path, target.size, o.dest, "analyze")
+                                    session_invalidate_path(mut sess, target.path)
+                                    let ns: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
                                     tui_draw_loading("bowie analyze", "Refreshing ${shorten_home(current, home)}...", color)?
-                                    rep = analyze_path(current, ignore_list, top_n, 10_000_000)
+                                    rep = analyze_path_cached(current, ignore_list, top_n, 10_000_000, ns, true, mut sess.analyze_reports, mut sess.disk)
                                     toast = green(color, "✓ Moved '${sanitize_terminal_text(target.name)}' to Trash")
                                 },
                                 .Err(e) => {
@@ -853,12 +904,12 @@ pub fn run_interactive_status(opts: RenderOpts) needs { std.sys.Fs, std.sys.Env,
     }
 }
 
-/// Interactive raw-mode paginated application picker (`bowie uninstall`).
-pub fn tui_pick_uninstall_app(apps: [InstalledApp], opts: RenderOpts) -> Option<InstalledApp> needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+/// Interactive raw-mode paginated application picker (`bowie uninstall`) with `[r] rescan`.
+pub fn tui_pick_uninstall_app(apps: [InstalledApp], opts: RenderOpts, timing_note: str) -> AppPickAction needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
     let color: bool = opts.color
     let binary: bool = opts.binary
     if apps.is_empty() {
-        tui_result_screen(ResultScreen {
+        let act: ResultAction = tui_result_screen(ResultScreen {
             title: "bowie uninstall",
             badge_kind: "readonly",
             badge_text: "NO APPS FOUND",
@@ -867,7 +918,7 @@ pub fn tui_pick_uninstall_app(apps: [InstalledApp], opts: RenderOpts) -> Option<
             footer_note: "No files were modified.",
             rows: [],
         }, color)?
-        return .None
+        return if act is .Rescan { .Rescan } else { .Cancel }
     }
     let cursor: u64 = 0
     let scroll: u64 = 0
@@ -881,7 +932,7 @@ pub fn tui_pick_uninstall_app(apps: [InstalledApp], opts: RenderOpts) -> Option<
 
         let out: str = "\x1b[H\x1b[2J"
         out.push(card_top("bowie uninstall · ${apps.len()} apps", w, color))
-        out.push(card_line("${pill_preview(color, "MOVES TO TRASH")}  Select an app to review its bundle & leftover caches", w, color))
+        out.push(card_line("${pill_preview(color, "MOVES TO TRASH")}  ${dim(color, timing_note)}", w, color))
         out.push(card_divider(w, color))
 
         let end_idx: u64 = if scroll + page_h < apps.len() { scroll + page_h } else { apps.len() }
@@ -906,7 +957,7 @@ pub fn tui_pick_uninstall_app(apps: [InstalledApp], opts: RenderOpts) -> Option<
         } else {
             out.push(card_line(dim(color, "${apps[cursor].bundle_id}  ·  ${apps[cursor].path}"), w, color))
         }
-        out.push(card_line(dim(color, "↑/↓ move  ·  Enter review removal plan  ·  Esc back"), w, color))
+        out.push(card_line(dim(color, "↑/↓ move  ·  Enter review removal plan  ·  r rescan  ·  Esc back"), w, color))
         out.push(card_bottom(w, color))
         raw_write(out)?
         notice = ""
@@ -916,15 +967,16 @@ pub fn tui_pick_uninstall_app(apps: [InstalledApp], opts: RenderOpts) -> Option<
             .Down => cursor = if cursor + 1 >= apps.len() { 0 } else { cursor + 1 },
             .Char { ch } if ch == 'k' => cursor = if cursor == 0 { apps.len() - 1 } else { cursor - 1 },
             .Char { ch } if ch == 'j' => cursor = if cursor + 1 >= apps.len() { 0 } else { cursor + 1 },
+            .Char { ch } if ch == 'r' || ch == 'R' => return .Rescan,
             .Enter => {
                 if apps[cursor].protected {
                     notice = "'${apps[cursor].name}' is system- or EDR-protected and cannot be uninstalled."
                     continue
                 }
-                return .Some(apps[cursor].clone())
+                return .Picked { app: apps[cursor].clone() }
             },
-            .Esc | .CtrlC | .Eof => return .None,
-            .Char { ch } if ch == 'q' || ch == 'Q' => return .None,
+            .Esc | .CtrlC | .Eof => return .Cancel,
+            .Char { ch } if ch == 'q' || ch == 'Q' => return .Cancel,
             _ => (),
         }
     }

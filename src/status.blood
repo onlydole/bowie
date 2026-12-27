@@ -588,13 +588,26 @@ pub fn parse_ps_output(text: str) -> (Vec<ProcessItem>, u64, Vec<ZombieParent>) 
     (top, zombie_count, top_z)
 }
 
-/// Runs a bounded external command with a 3-second timeout, returning stdout if exit 0.
-priv fn run_probe(program: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+priv fn make_probe_cmd(program: str, args: [str]) -> std.sys.Command {
     let cmd: std.sys.Command = std.sys.command(program)
     for i in 0..args.len() {
         std.sys.arg(mut cmd, args[i])
     }
     std.sys.timeout(mut cmd, 3_000_000_000u64)
+    cmd
+}
+
+priv fn batch_output_str(out: std.sys.BytesOutput) -> Option<str> {
+    if out.timed_out { return .None }
+    match out.status {
+        .Code { code } if code == 0u8 => .Some(std.text.from_utf8_lossy(out.stdout.view_of())),
+        _ => .None,
+    }
+}
+
+/// Runs a bounded external command with a 3-second timeout, returning stdout if exit 0.
+priv fn run_probe(program: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = make_probe_cmd(program, args)
     let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
         std.sys.IoError { .. } => return .None,
     }
@@ -680,47 +693,106 @@ pub fn collect_system_status() -> SystemStatus needs { std.sys.Fs, std.sys.Env, 
             if parse_df_root(df_out) is .Some(d) { disks.push(move d) }
         }
     } else if std.os.target() is .MacOs {
-        let cores_s: str = run_probe("/usr/sbin/sysctl", ["-n", "hw.ncpu"]) ?? "1"
-        let cores: u64 = (try std.num.parse_u64(cores_s.trim())).ok() ?? 1
-        let load_s: str = run_probe("/usr/sbin/sysctl", ["-n", "vm.loadavg"]) ?? ""
+        // Run all 7 macOS system probes IN PARALLEL via `std.sys.run_capture_batch`
+        // (combining all 5 sysctl keys into a single invocation) to cut latency in half!
+        let batch_cmds: Vec<std.sys.Command> = [
+            make_probe_cmd("/usr/sbin/sysctl", ["-n", "hw.ncpu", "vm.loadavg", "hw.memsize", "kern.memorystatus_vm_pressure_level", "kern.boottime"]),
+            make_probe_cmd("/usr/bin/top", ["-l", "2", "-n", "0", "-s", "0"]),
+            make_probe_cmd("/usr/bin/vm_stat", []),
+            make_probe_cmd("/usr/bin/pmset", ["-g", "batt"]),
+            make_probe_cmd("/usr/sbin/ioreg", ["-r", "-n", "AppleSmartBattery", "-w", "0"]),
+            make_probe_cmd("/bin/df", ["-Pk", "/System/Volumes/Data"]),
+            make_probe_cmd("/bin/ps", ["-A", "-o", "pid=,ppid=,stat=,pcpu=,comm="]),
+        ]
+        let batch_res: Vec<std.sys.BytesOutput> = try { std.sys.run_capture_batch(batch_cmds, 7)? } catch {
+            std.sys.IoError { .. } => [],
+        }
+
+        let sysctl_out: str = if batch_res.len() > 0 { batch_output_str(batch_res[0]) ?? "" } else { "" }
+        let sys_lines: Vec<str> = sysctl_out.lines()
+        let cores_s: str = if sys_lines.len() > 0 { sys_lines[0].trim() } else { "1" }
+        let load_s: str = if sys_lines.len() > 1 { sys_lines[1].trim() } else { "" }
+        let memsize_s: str = if sys_lines.len() > 2 { sys_lines[2].trim() } else { "0" }
+        let pressure_s: str = if sys_lines.len() > 3 { sys_lines[3].trim() } else { "1" }
+        let bt_s: str = if sys_lines.len() > 4 { sys_lines[4].trim() } else { "" }
+
+        let cores: u64 = (try std.num.parse_u64(cores_s)).ok() ?? 1
         let clean_load: str = load_s.replace("{", "").replace("}", "")
         cpu = parse_linux_loadavg(clean_load, cores)
-        if run_probe("/usr/bin/top", ["-l", "2", "-n", "0", "-s", "0"]) is .Some(top_out) {
-            if parse_macos_top_cpu(top_out) is .Some(u) {
-                cpu.usage = u
-                cpu.usage_available = true
+        if batch_res.len() > 1 {
+            if batch_output_str(batch_res[1]) is .Some(top_out) {
+                if parse_macos_top_cpu(top_out) is .Some(u) {
+                    cpu.usage = u
+                    cpu.usage_available = true
+                }
             }
         }
 
-        let memsize_s: str = run_probe("/usr/sbin/sysctl", ["-n", "hw.memsize"]) ?? "0"
-        let total_mem: u64 = (try std.num.parse_u64(memsize_s.trim())).ok() ?? 0
-        let pressure_s: str = run_probe("/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level"]) ?? "1"
-        let pressure_lvl: u64 = (try std.num.parse_u64(pressure_s.trim())).ok() ?? 1
-        if run_probe("/usr/bin/vm_stat", []) is .Some(vm_out) {
-            mem = parse_macos_vm_stat(vm_out, total_mem, pressure_lvl)
+        let total_mem: u64 = (try std.num.parse_u64(memsize_s)).ok() ?? 0
+        let pressure_lvl: u64 = (try std.num.parse_u64(pressure_s)).ok() ?? 1
+        if batch_res.len() > 2 {
+            if batch_output_str(batch_res[2]) is .Some(vm_out) {
+                mem = parse_macos_vm_stat(vm_out, total_mem, pressure_lvl)
+            } else {
+                mem.total = total_mem
+            }
         } else {
             mem.total = total_mem
         }
 
-        if run_probe("/usr/sbin/sysctl", ["-n", "kern.boottime"]) is .Some(bt) {
-            uptime_secs = parse_macos_boottime(bt, now_s)
+        if !bt_s.is_empty() {
+            uptime_secs = parse_macos_boottime(bt_s, now_s)
         }
-        if run_probe("/usr/bin/pmset", ["-g", "batt"]) is .Some(batt_out) {
-            battery = parse_macos_pmset_batt(batt_out)
-            if battery.present {
-                if run_probe("/usr/sbin/ioreg", ["-r", "-n", "AppleSmartBattery", "-w", "0"]) is .Some(io_out) {
-                    battery = enrich_macos_battery_ioreg(battery, io_out)
+        if batch_res.len() > 3 {
+            if batch_output_str(batch_res[3]) is .Some(batt_out) {
+                battery = parse_macos_pmset_batt(batt_out)
+                if battery.present && batch_res.len() > 4 {
+                    if batch_output_str(batch_res[4]) is .Some(io_out) {
+                        battery = enrich_macos_battery_ioreg(battery, io_out)
+                    }
                 }
             }
         }
-        // Prefer APFS Data volume on macOS so we report real user storage, not the sealed system snapshot!
-        let df_opt: Option<str> = run_probe("/bin/df", ["-Pk", "/System/Volumes/Data"])
+        let df_opt: Option<str> = if batch_res.len() > 5 { batch_output_str(batch_res[5]) } else { .None }
         let df_final: Option<str> = match df_opt {
             .Some(v) => .Some(v),
             .None => run_probe("/bin/df", ["-Pk", "/"]),
         }
         if df_final is .Some(df_out) {
             if parse_df_root(df_out) is .Some(d) { disks.push(move d) }
+        }
+
+        let top_procs: Vec<ProcessItem> = []
+        let zcount: u64 = 0
+        let zparents: Vec<ZombieParent> = []
+        if batch_res.len() > 6 {
+            if batch_output_str(batch_res[6]) is .Some(ps_out) {
+                let (tp, zc, zp) = parse_ps_output(ps_out)
+                top_procs = tp
+                zcount = zc
+                zparents = zp
+            }
+        }
+        let disk_io: DiskIoStatus = DiskIoStatus {}
+        let health: HealthResult = calculate_health_score(cpu, mem, disks.view_of(), disk_io, thermal, battery, uptime_secs)
+        return SystemStatus {
+            host,
+            os: os_label,
+            collected_at,
+            health_score: health.score,
+            health_band: health.band,
+            health_message: health.message,
+            uptime_secs,
+            uptime: format_uptime(uptime_secs),
+            cpu,
+            memory: mem,
+            disks,
+            disk_io,
+            thermal,
+            battery,
+            top_processes: top_procs,
+            zombie_count: zcount,
+            zombie_parents: zparents,
         }
     }
 

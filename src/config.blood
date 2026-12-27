@@ -93,6 +93,25 @@ pub fn resolve_log_dir(home: str) -> str needs { std.sys.Env } {
     std.path.join(home, ".local/state/bowie")
 }
 
+/// Returns the scan-cache directory (`$BOWIE_CACHE_DIR`, `~/Library/Caches/bowie` on macOS,
+/// or `$XDG_CACHE_HOME/bowie` / `~/.cache/bowie` on Linux).
+pub fn resolve_cache_dir(home: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BOWIE_CACHE_DIR") is .Some(dir) {
+        let t: str = dir.trim()
+        if !t.is_empty() && t.byte(0) == '/' { return bowie.safety.normalize_lexical_path(t) }
+    }
+    if std.os.target() is .MacOs {
+        return std.path.join(home, "Library/Caches/bowie")
+    }
+    if std.sys.Env.var("XDG_CACHE_HOME") is .Some(xdg) {
+        let t: str = xdg.trim()
+        if !t.is_empty() && t.byte(0) == '/' {
+            return bowie.safety.normalize_lexical_path(std.path.join(t, "bowie"))
+        }
+    }
+    std.path.join(home, ".cache/bowie")
+}
+
 pub fn config_file_path(config_dir: str) -> str {
     std.path.join(config_dir, "config.json")
 }

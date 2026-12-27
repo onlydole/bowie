@@ -296,17 +296,34 @@ pub fn resolve_purge_roots(
     default_purge_roots(home)
 }
 
-/// Scans `roots` up to `max_depth` levels for rebuildable project artifacts.
-/// Skips all dot-directories (except the explicit worktree roots themselves), `Library`,
-/// and `*.app` bundles so `purge ~` never touches installed software or editor extensions.
-pub fn scan_purge(
+/// Scans `roots` up to `max_depth` levels for rebuildable project artifacts without caching.
+priv fn scan_purge(
     roots: [str],
     home: str,
     ignore_list: [str],
     min_age_days: u64,
     max_depth: u64,
 ) -> PurgePlan needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let dummy_cache: ScanCache = ScanCache { cache_dir: "", data: PersistedScanCache {} }
+    scan_purge_cached(roots, home, ignore_list, min_age_days, max_depth, false, mut dummy_cache)
+}
+
+/// Cache-accelerated project artifact scanner.
+/// Reuses mtime-validated `(bytes, files, newest_mtime_ns)` from `ScanCache` for unchanged
+/// artifacts (30-min TTL) so repeat scans skip walking huge `node_modules`/`target` trees.
+/// `execute_purge` STILL runs all live safety & git-tracked guards right before deletion!
+pub fn scan_purge_cached(
+    roots: [str],
+    home: str,
+    ignore_list: [str],
+    min_age_days: u64,
+    max_depth: u64,
+    use_cache: bool,
+    mut cache: ScanCache,
+) -> PurgePlan needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     let now_ns: i64 = std.sys.Clock.wall().ns
+    let now_secs: u64 = if now_ns > 0 { (now_ns / 1_000_000_000i64).to_u64() } else { 0 }
+    let ci: CompiledIgnore = compile_ignore(ignore_list, [])
     let eff_depth: u64 = if max_depth == 0 { 6 } else { max_depth }
     let active_roots: Vec<str> = []
     let candidates: Vec<PurgeCandidate> = []
@@ -338,7 +355,7 @@ pub fn scan_purge(
             for e in entries {
                 if !(e.kind is .Dir) { continue }
                 let child: str = std.path.join(cur, e.name)
-                if is_ignored(child, ignore_list) { continue }
+                if compiled_ignore_matches(ci, child) { continue }
 
                 if is_purge_artifact_name(e.name) {
                     if !cur_is_project {
@@ -357,21 +374,48 @@ pub fn scan_purge(
                         })
                         continue
                     }
-                    if check_purge_artifact_guard(child) is .Some(guard_reason) {
-                        guarded.push(PurgeGuardedItem {
-                            path: child,
-                            reason: guard_reason,
-                        })
-                        continue
-                    }
                     let cst_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(child)?) } catch {
                         std.sys.IoError { .. } => .None,
                     }
-                    let (dev_v, ino_v, ino_hi_v): (u64, u64, u64) = match cst_opt {
-                        .Some(st) => (st.dev, st.inode, st.inode_hi),
-                        .None => (0, 0, 0),
+                    let (dev_v, ino_v, ino_hi_v, child_mtime): (u64, u64, u64, i64) = match cst_opt {
+                        .Some(st) => (st.dev, st.inode, st.inode_hi, st.modified.ns),
+                        .None => (0, 0, 0, 0),
                     }
-                    let stats: TreeStats = measure_tree(child, ignore_list, 0)
+                    // Fast path: only previously verified UNGUARDED artifacts are stored in ScanCache,
+                    // so a valid mtime hit skips re-walking huge trees during scan (`execute_purge`
+                    // STILL re-runs all live guards right before deleting!).
+                    let cached_stats: Option<TreeStats> = if use_cache && child_mtime != 0 {
+                        cache_lookup_dir(mut cache, child, child_mtime, now_secs, DIR_CACHE_TTL_PURGE_SECS)
+                    } else {
+                        .None
+                    }
+                    let stats: TreeStats = match cached_stats {
+                        .Some(hit) => hit,
+                        .None => {
+                            if check_purge_artifact_guard(child) is .Some(guard_reason) {
+                                guarded.push(PurgeGuardedItem {
+                                    path: child,
+                                    reason: guard_reason,
+                                })
+                                continue
+                            }
+                            let measured: TreeStats = measure_tree_cached(
+                                child,
+                                ignore_list,
+                                [],
+                                MeasureOpts {
+                                    use_cache,
+                                    now_secs,
+                                    ttl_secs: DIR_CACHE_TTL_PURGE_SECS,
+                                },
+                                mut cache,
+                            )
+                            if use_cache && child_mtime != 0 {
+                                cache_put_dir(mut cache, child, child_mtime, measured, now_secs)
+                            }
+                            measured
+                        },
+                    }
                     let age_days: u64 = compute_age_days(now_ns, stats.newest_mtime_ns)
                     let recent: bool = age_days < min_age_days
                     let preselected: bool = !recent

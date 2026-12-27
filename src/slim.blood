@@ -118,12 +118,23 @@ pub fn inspect_binary_fat_header(path: str) -> FatSliceInfo needs { std.sys.Fs }
 /// Scans `/Applications` and `~/Applications` for universal (arm64 + x86_64) apps
 /// eligible for Apple Silicon slice thinning, reporting exact reclaimable Intel slice bytes.
 pub fn scan_slim(home: str) -> SlimReport needs { std.sys.Fs, std.sys.Process } {
-    let apps: Vec<InstalledApp> = discover_installed_apps(home, [], false)
+    let dummy_cache: ScanCache = ScanCache { cache_dir: "", data: PersistedScanCache {} }
+    scan_slim_cached(home, 0, false, mut dummy_cache)
+}
+
+/// Cache-accelerated read-only Mach-O universal binary inspection validated against executable mtime & size.
+pub fn scan_slim_cached(
+    home: str,
+    now_secs: u64,
+    use_cache: bool,
+    mut cache: ScanCache,
+) -> SlimReport needs { std.sys.Fs, std.sys.Process } {
+    let app_pol: CachePolicy = if use_cache { .Enabled { now_secs } } else { .Disabled }
+    let apps: Vec<InstalledApp> = discover_installed_apps_cached(home, [], false, app_pol, mut cache)
     let candidates: Vec<SlimCandidate> = []
     let total: u64 = 0
     for app in apps {
         if app.protected || !app.official_uninstaller.is_empty() { continue }
-        // Skip App Store apps (presence of `_MASReceipt/receipt`).
         let mas_receipt: str = std.path.join(app.path, "Contents/_MASReceipt/receipt")
         if (try std.sys.Fs.exists(mas_receipt)).ok() ?? false { continue }
         let macos_dir: str = std.path.join(app.path, "Contents/MacOS")
@@ -133,7 +144,43 @@ pub fn scan_slim(home: str) -> SlimReport needs { std.sys.Fs, std.sys.Process } 
         for e in entries {
             if !(e.kind is .File) { continue }
             let bin_path: str = std.path.join(macos_dir, e.name)
+            let bst_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(bin_path)?) } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            let (bmtime, blen): (i64, u64) = match bst_opt {
+                .Some(bst) => (bst.modified.ns, bst.len),
+                .None => (0, 0),
+            }
+            if use_cache && bmtime != 0 {
+                if cache_lookup_slim(mut cache, app.path, bin_path, bmtime, blen, now_secs) is .Some(ce) {
+                    if ce.is_universal && ce.x86_64_bytes > 0 {
+                        total = std.u64.saturating_add(total, ce.x86_64_bytes)
+                        candidates.push(SlimCandidate {
+                            app_name: ce.app_name,
+                            bundle_id: ce.bundle_id,
+                            app_path: app.path.clone(),
+                            binary_path: bin_path,
+                            x86_64_bytes: ce.x86_64_bytes,
+                            arm64_bytes: ce.arm64_bytes,
+                        })
+                    }
+                    continue
+                }
+            }
             let info: FatSliceInfo = inspect_binary_fat_header(bin_path)
+            if use_cache && bmtime != 0 {
+                cache_put_slim(mut cache, app.path, SlimCacheEntry {
+                    bin_path: bin_path.clone(),
+                    bin_mtime_ns: bmtime,
+                    bin_len: blen,
+                    app_name: app.name.clone(),
+                    bundle_id: app.bundle_id.clone(),
+                    is_universal: info.is_universal,
+                    x86_64_bytes: info.x86_64_bytes,
+                    arm64_bytes: info.arm64_bytes,
+                    cached_at_secs: now_secs,
+                })
+            }
             if info.is_universal && info.x86_64_bytes > 0 {
                 total = std.u64.saturating_add(total, info.x86_64_bytes)
                 candidates.push(SlimCandidate {

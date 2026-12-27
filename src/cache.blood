@@ -1,0 +1,353 @@
+/// Intelligent mtime-validated persistent disk cache & in-session TUI cache for `bowie`.
+///
+/// Safety invariant:
+/// - Cache entries accelerate read-only scanning, sizing, and metadata display ONLY.
+/// - Every destructive action STILL re-validates live via `bowie.safety` (6 layers + FileId)
+///   and live purge guards at the deletion boundary.
+/// - Mutations immediately invalidate the deleted path, all its descendants, and all ancestors.
+namespace bowie
+
+pub const SCAN_CACHE_VERSION: u64 = 1
+pub const DIR_CACHE_TTL_CLEAN_SECS: u64 = 900      // 15 minutes for volatile caches
+pub const DIR_CACHE_TTL_PURGE_SECS: u64 = 1800     // 30 minutes for project build artifacts
+pub const DIR_CACHE_TTL_ANALYZE_SECS: u64 = 1800   // 30 minutes for disk analyzer subtrees
+pub const APP_CACHE_TTL_SECS: u64 = 7200           // 2 hours for .app bundle metadata & size
+priv const MAX_CACHED_DIRS: u64 = 4000
+
+/// Controls whether a scan reads/writes `ScanCache` (avoids adjacent bool parameters).
+@derive(std.Eq, std.Show, Copy)
+pub enum CachePolicy {
+    Disabled,
+    Enabled { now_secs: u64 },
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct DirCacheEntry {
+    pub mtime_ns: i64 = 0,
+    pub bytes: u64 = 0,
+    pub files: u64 = 0,
+    pub dirs: u64 = 0,
+    pub newest_mtime_ns: i64 = 0,
+    pub partial: bool = false,
+    pub cached_at_secs: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AppCacheEntry {
+    pub app_mtime_ns: i64 = 0,
+    pub plist_mtime_ns: i64 = 0,
+    pub name: str = "",
+    pub bundle_id: str = "",
+    pub size: u64 = 0,
+    pub cached_at_secs: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SlimCacheEntry {
+    pub bin_path: str = "",
+    pub bin_mtime_ns: i64 = 0,
+    pub bin_len: u64 = 0,
+    pub app_name: str = "",
+    pub bundle_id: str = "",
+    pub is_universal: bool = false,
+    pub x86_64_bytes: u64 = 0,
+    pub arm64_bytes: u64 = 0,
+    pub cached_at_secs: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PersistedScanCache {
+    pub version: u64 = SCAN_CACHE_VERSION,
+    pub dirs: Map<str, DirCacheEntry> = Map.new(),
+    pub apps: Map<str, AppCacheEntry> = Map.new(),
+    pub slim: Map<str, SlimCacheEntry> = Map.new(),
+}
+
+/// Live in-memory wrapper around `PersistedScanCache` with dirty tracking and O(1) lookups.
+pub struct ScanCache {
+    pub cache_dir: str,
+    pub data: PersistedScanCache,
+    pub dirty: bool = false,
+    pub hits: u64 = 0,
+    pub misses: u64 = 0,
+}
+
+/// Returns the JSON path for `bowie`'s persistent scan cache.
+pub fn scan_cache_file_path(cache_dir: str) -> str {
+    std.path.join(cache_dir, "scan_cache.json")
+}
+
+/// Loads `ScanCache` from disk (returning a clean empty cache on missing/corrupt/old version).
+pub fn load_scan_cache(cache_dir: str) -> ScanCache needs { std.sys.Fs } {
+    let empty: ScanCache = ScanCache {
+        cache_dir: cache_dir.clone(),
+        data: PersistedScanCache {},
+        dirty: false,
+        hits: 0,
+        misses: 0,
+    }
+    if cache_dir.is_empty() { return empty }
+    let p: str = scan_cache_file_path(cache_dir)
+    let exists: bool = (try std.sys.Fs.exists(p)).ok() ?? false
+    if !exists { return empty }
+    let text: str = (try std.sys.Fs.read_text(p)).ok() ?? ""
+    if text.trim().is_empty() { return empty }
+    let decoded_opt: Option<PersistedScanCache> = (try std.json.decode<PersistedScanCache>(text)).ok()
+    match decoded_opt {
+        .Some(d) if d.version == SCAN_CACHE_VERSION => ScanCache {
+            cache_dir: cache_dir.clone(),
+            data: d,
+            dirty: false,
+            hits: 0,
+            misses: 0,
+        },
+        _ => empty,
+    }
+}
+
+/// Persists `ScanCache` to disk with `0600` permissions if modified (best-effort, never blocks CLI).
+pub fn save_scan_cache(mut cache: ScanCache) needs { std.sys.Fs } {
+    if !cache.dirty || cache.cache_dir.is_empty() { return }
+    let p: str = scan_cache_file_path(cache.cache_dir)
+    let raw: str = std.json.encode<PersistedScanCache>(cache.data)
+    let ok: bool = try {
+        std.sys.Fs.make_dir_all(cache.cache_dir)?
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(p),
+            std.sys.OpenHow.Truncate,
+            384u32,
+        )?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, raw)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok { cache.dirty = false }
+}
+
+/// Looks up a directory size entry validated against BOTH its current `mtime_ns` and `ttl_secs`.
+pub fn cache_lookup_dir(
+    mut cache: ScanCache,
+    path: str,
+    mtime_ns: i64,
+    now_secs: u64,
+    ttl_secs: u64,
+) -> Option<TreeStats> {
+    let key: str = bowie.safety.normalize_lexical_path(path)
+    match cache.data.dirs.get_view(key) {
+        .Some(e) => {
+            let age: u64 = if now_secs >= e.cached_at_secs { now_secs - e.cached_at_secs } else { 0 }
+            if e.mtime_ns == mtime_ns && age <= ttl_secs {
+                cache.hits = std.u64.saturating_add(cache.hits, 1)
+                return .Some(TreeStats {
+                    bytes: e.bytes,
+                    files: e.files,
+                    dirs: e.dirs,
+                    newest_mtime_ns: e.newest_mtime_ns,
+                    status: if e.partial { .Partial } else { .Complete },
+                    errors: if e.partial { 1 } else { 0 },
+                })
+            }
+            cache.misses = std.u64.saturating_add(cache.misses, 1)
+            .None
+        },
+        .None => {
+            cache.misses = std.u64.saturating_add(cache.misses, 1)
+            .None
+        },
+    }
+}
+
+/// Stores a measured directory subtree into `ScanCache` (capped at `MAX_CACHED_DIRS`).
+pub fn cache_put_dir(
+    mut cache: ScanCache,
+    path: str,
+    mtime_ns: i64,
+    stats: TreeStats,
+    now_secs: u64,
+) {
+    let key: str = bowie.safety.normalize_lexical_path(path)
+    if cache.data.dirs.len() >= MAX_CACHED_DIRS && !cache.data.dirs.contains_str(key) {
+        return
+    }
+    let entry: DirCacheEntry = DirCacheEntry {
+        mtime_ns,
+        bytes: stats.bytes,
+        files: stats.files,
+        dirs: stats.dirs,
+        newest_mtime_ns: stats.newest_mtime_ns,
+        partial: !(stats.status is .Complete),
+        cached_at_secs: now_secs,
+    }
+    let _ = cache.data.dirs.insert(key, entry)
+    cache.dirty = true
+}
+
+/// Looks up cached macOS `.app` bundle metadata + size validated against bundle & Info.plist mtimes.
+pub fn cache_lookup_app(
+    mut cache: ScanCache,
+    app_path: str,
+    app_mtime_ns: i64,
+    plist_mtime_ns: i64,
+    now_secs: u64,
+) -> Option<AppCacheEntry> {
+    let key: str = bowie.safety.normalize_lexical_path(app_path)
+    match cache.data.apps.get_view(key) {
+        .Some(e) => {
+            let age: u64 = if now_secs >= e.cached_at_secs { now_secs - e.cached_at_secs } else { 0 }
+            if e.app_mtime_ns == app_mtime_ns && e.plist_mtime_ns == plist_mtime_ns && age <= APP_CACHE_TTL_SECS {
+                cache.hits = std.u64.saturating_add(cache.hits, 1)
+                return .Some(e.to_owned())
+            }
+            cache.misses = std.u64.saturating_add(cache.misses, 1)
+            .None
+        },
+        .None => {
+            cache.misses = std.u64.saturating_add(cache.misses, 1)
+            .None
+        },
+    }
+}
+
+/// Stores macOS `.app` bundle metadata + measured size into `ScanCache`.
+pub fn cache_put_app(mut cache: ScanCache, app_path: str, entry: AppCacheEntry) {
+    let key: str = bowie.safety.normalize_lexical_path(app_path)
+    let _ = cache.data.apps.insert(key, entry.clone())
+    cache.dirty = true
+}
+
+/// Looks up cached Mach-O universal binary inspection validated against executable mtime & byte length.
+pub fn cache_lookup_slim(
+    mut cache: ScanCache,
+    app_path: str,
+    bin_path: str,
+    bin_mtime_ns: i64,
+    bin_len: u64,
+    now_secs: u64,
+) -> Option<SlimCacheEntry> {
+    let key: str = bowie.safety.normalize_lexical_path(app_path)
+    match cache.data.slim.get_view(key) {
+        .Some(e) => {
+            let age: u64 = if now_secs >= e.cached_at_secs { now_secs - e.cached_at_secs } else { 0 }
+            if e.bin_path == bin_path && e.bin_mtime_ns == bin_mtime_ns && e.bin_len == bin_len && age <= APP_CACHE_TTL_SECS {
+                cache.hits = std.u64.saturating_add(cache.hits, 1)
+                return .Some(e.to_owned())
+            }
+            cache.misses = std.u64.saturating_add(cache.misses, 1)
+            .None
+        },
+        .None => {
+            cache.misses = std.u64.saturating_add(cache.misses, 1)
+            .None
+        },
+    }
+}
+
+/// Stores a Mach-O universal binary inspection result into `ScanCache`.
+pub fn cache_put_slim(mut cache: ScanCache, app_path: str, entry: SlimCacheEntry) {
+    let key: str = bowie.safety.normalize_lexical_path(app_path)
+    let _ = cache.data.slim.insert(key, entry.clone())
+    cache.dirty = true
+}
+
+/// Invalidates `target_path`, every descendant beneath it, and every ancestor directory above it
+/// so deletions/trashes NEVER leave stale byte totals in cache.
+pub fn cache_invalidate_path(mut cache: ScanCache, target_path: str) {
+    let norm: str = bowie.safety.normalize_lexical_path(target_path)
+    let low: str = ascii_lower(norm)
+    let prefix: str = if low == "/" { "/" } else { "${low}/" }
+
+    // 1. Remove target + all descendants + all ancestors from `dirs`
+    let dir_keys: [str] = cache.data.dirs.keys_view()
+    let drop_dirs: Vec<str> = []
+    for i in 0..dir_keys.len() {
+        let k: str = dir_keys[i].clone()
+        let k_low: str = ascii_lower(k)
+        let k_pref: str = if k_low == "/" { "/" } else { "${k_low}/" }
+        if k_low == low || k_low.starts_with(prefix) || low.starts_with(k_pref) {
+            drop_dirs.push(k)
+        }
+    }
+    for k in drop_dirs {
+        let _ = cache.data.dirs.remove(k)
+        cache.dirty = true
+    }
+
+    // 2. Remove matching app / slim entries if target overlaps an app bundle
+    let app_keys: [str] = cache.data.apps.keys_view()
+    let drop_apps: Vec<str> = []
+    for i in 0..app_keys.len() {
+        let k: str = app_keys[i].clone()
+        let k_low: str = ascii_lower(k)
+        let k_pref: str = "${k_low}/"
+        if k_low == low || k_low.starts_with(prefix) || low.starts_with(k_pref) {
+            drop_apps.push(k)
+        }
+    }
+    for k in drop_apps {
+        let _ = cache.data.apps.remove(k)
+        cache.dirty = true
+    }
+
+    let slim_keys: [str] = cache.data.slim.keys_view()
+    let drop_slim: Vec<str> = []
+    for i in 0..slim_keys.len() {
+        let k: str = slim_keys[i].clone()
+        let k_low: str = ascii_lower(k)
+        let k_pref: str = "${k_low}/"
+        if k_low == low || k_low.starts_with(prefix) || low.starts_with(k_pref) {
+            drop_slim.push(k)
+        }
+    }
+    for k in drop_slim {
+        let _ = cache.data.slim.remove(k)
+        cache.dirty = true
+    }
+}
+
+/// Clears all entries in `ScanCache` (used when the user explicitly presses `[r] Rescan`).
+pub fn cache_clear_all(mut cache: ScanCache) {
+    cache.data.dirs = Map.new()
+    cache.data.apps = Map.new()
+    cache.data.slim = Map.new()
+    cache.hits = 0
+    cache.misses = 0
+    cache.dirty = true
+}
+
+/// In-session TUI cache shared across all screens inside `bowie` interactive mode so
+/// switching between Clean, Purge, Analyze, Uninstall, and Slim is instantaneous.
+pub struct SessionCache {
+    pub disk: ScanCache,
+    pub clean_plan: Option<CleanPlan> = .None,
+    pub purge_plan: Option<PurgePlan> = .None,
+    pub installed_apps: Option<Vec<InstalledApp>> = .None,
+    pub slim_report: Option<SlimReport> = .None,
+    pub analyze_reports: Map<str, AnalyzeReport> = Map.new(),
+}
+
+/// Invalidates in-session plans & memoized analyze reports affected by a mutation at `path`.
+pub fn session_invalidate_path(mut sess: SessionCache, path: str) {
+    cache_invalidate_path(mut sess.disk, path)
+    sess.clean_plan = .None
+    sess.purge_plan = .None
+    sess.installed_apps = .None
+    sess.slim_report = .None
+    let norm: str = bowie.safety.normalize_lexical_path(path)
+    let low: str = ascii_lower(norm)
+    let prefix: str = if low == "/" { "/" } else { "${low}/" }
+    let akeys: [str] = sess.analyze_reports.keys_view()
+    let drop_a: Vec<str> = []
+    for i in 0..akeys.len() {
+        let k: str = akeys[i].clone()
+        let k_low: str = ascii_lower(k)
+        let k_pref: str = if k_low == "/" { "/" } else { "${k_low}/" }
+        if k_low == low || k_low.starts_with(prefix) || low.starts_with(k_pref) {
+            drop_a.push(k)
+        }
+    }
+    for k in drop_a {
+        let _ = sess.analyze_reports.remove(k)
+    }
+}

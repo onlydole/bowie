@@ -226,22 +226,27 @@ priv fn parse_bool_text(s: str) -> Option<bool> {
 }
 
 /// Enters raw mode + alternate screen if not already inside one, runs `dispatch_cli_inner`,
-/// and guarantees terminal restoration on every return path via `defer`.
+/// and guarantees terminal restoration + cache persistence on every return path via `defer`.
 priv fn run_with_alt_raw(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
     defer { let _ = std.os.into_raw(move stdin_fd) }
+    let home_opt: Option<str> = (try resolve_home()).ok()
+    let cdir: str = match home_opt { .Some(h) => resolve_cache_dir(h), .None => "" }
+    let sess: SessionCache = SessionCache { disk: load_scan_cache(cdir) }
+    defer save_scan_cache(mut sess.disk)
+
     let saved_opt: Option<std.sys.TtyMode> = try { .Some(std.sys.Tty.raw_mode(stdin_fd)?) } catch {
         std.sys.IoError { .. } => .None,
     }
     let Some(saved) = saved_opt else {
-        return dispatch_cli_inner(app, .Cli)?
+        return dispatch_cli_inner(app, .Cli, mut sess)?
     }
     write_out_str("\x1b[?1049h\x1b[?25l")?
     defer {
         let _ = try write_out_str("\x1b[?25h\x1b[?1049l")
         let _ = try std.sys.Tty.restore(stdin_fd, saved)
     }
-    dispatch_cli_inner(app, .InAltScreen)?
+    dispatch_cli_inner(app, .InAltScreen, mut sess)?
 }
 
 /// Decides whether a CLI invocation should automatically launch full-screen raw-mode TUI.
@@ -263,12 +268,20 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
     if wants_interactive_tui(app) {
         return run_with_alt_raw(app)?
     }
-    dispatch_cli_inner(app, .Cli)?
+    let home_opt: Option<str> = (try resolve_home()).ok()
+    let cdir: str = match home_opt { .Some(h) => resolve_cache_dir(h), .None => "" }
+    let sess: SessionCache = SessionCache { disk: load_scan_cache(cdir) }
+    defer save_scan_cache(mut sess.disk)
+    dispatch_cli_inner(app, .Cli, mut sess)?
 }
 
 /// Core command dispatcher supporting both scripted CLI mode (`.Cli`) and full-screen
-/// raw-mode interactive TUI mode (`.InAltScreen`).
-priv fn dispatch_cli_inner(app: BowieCli, ui: UiContext) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+/// raw-mode interactive TUI mode (`.InAltScreen`), backed by `SessionCache`.
+priv fn dispatch_cli_inner(
+    app: BowieCli,
+    ui: UiContext,
+    mut sess: SessionCache,
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let color: bool = use_color(app.global.no_color)
     let in_tui: bool = ui is .InAltScreen
 
@@ -335,7 +348,9 @@ priv fn dispatch_cli_inner(app: BowieCli, ui: UiContext) -> u8 needs { std.sys.F
     }
     let config_dir: str = resolve_config_dir(home)
     let log_dir: str = resolve_log_dir(home)
+    let cache_dir: str = resolve_cache_dir(home)
     let trash_dir: str = resolve_trash_dir(home)
+    let now_secs: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
 
     let cfg: BowieConfig = try { load_config(config_dir)? } catch {
         std.sys.IoError { kind, path } => {
@@ -365,6 +380,7 @@ priv fn dispatch_cli_inner(app: BowieCli, ui: UiContext) -> u8 needs { std.sys.F
         },
     }
     let ignore_list: Vec<str> = effective_ignore_list(raw_ignore.view_of(), config_dir, log_dir)
+    ignore_list.push(cache_dir.clone())
     let oplog_on: bool = is_oplog_enabled(cfg)
     let pid: u32 = std.sys.Process.pid()
     let is_tty: bool = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
@@ -373,35 +389,57 @@ priv fn dispatch_cli_inner(app: BowieCli, ui: UiContext) -> u8 needs { std.sys.F
         .Cat | .Completion { .. } | .Status { .. } => 0u8,
         .Slim { json } => {
             if in_tui && !json {
-                tui_draw_loading("bowie slim", "Inspecting Mach-O universal headers in /Applications...", color)?
-                let rep: SlimReport = scan_slim(home)
-                let rows: Vec<ResultRow> = []
-                for c in rep.candidates {
-                    rows.push(ResultRow {
-                        icon: cyan(color, "◎"),
-                        label: c.app_name.clone(),
-                        right: format_bytes(c.x86_64_bytes, binary),
-                        detail: "Intel x86_64 slice: ${format_bytes(c.x86_64_bytes, binary)} · arm64 slice: ${format_bytes(c.arm64_bytes, binary)} · ${c.app_path}",
-                    })
+                let force_rescan: bool = false
+                loop {
+                    let t0: u64 = std.sys.Clock.now()
+                    let from_sess: bool = false
+                    let rep: SlimReport = match sess.slim_report {
+                        .Some(r) if !force_rescan => {
+                            from_sess = true
+                            r.clone()
+                        },
+                        _ => {
+                            tui_draw_loading("bowie slim", "Inspecting Mach-O universal headers in /Applications...", color)?
+                            let fresh: SlimReport = scan_slim_cached(home, now_secs, !force_rescan, mut sess.disk)
+                            sess.slim_report = .Some(fresh.clone())
+                            fresh
+                        },
+                    }
+                    let ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000
+                    let timing: str = if from_sess || ms < 15 { "⚡ cached (${ms} ms)" } else { "scanned in ${ms} ms" }
+                    let rows: Vec<ResultRow> = []
+                    for c in rep.candidates {
+                        rows.push(ResultRow {
+                            icon: cyan(color, "◎"),
+                            label: c.app_name.clone(),
+                            right: format_bytes(c.x86_64_bytes, binary),
+                            detail: "Intel x86_64: ${format_bytes(c.x86_64_bytes, binary)} · arm64: ${format_bytes(c.arm64_bytes, binary)} · ${c.app_path}",
+                        })
+                    }
+                    let head: str = if rep.candidates.is_empty() {
+                        "No universal (fat) apps found — 0 bytes wasted on Intel slices"
+                    } else {
+                        "${format_bytes(rep.total_reclaimable_bytes, binary)} of Intel x86_64 slices across ${rep.candidates.len()} universal app(s)"
+                    }
+                    let act: ResultAction = tui_result_screen(ResultScreen {
+                        title: "bowie slim · Mach-O universal inspection",
+                        badge_kind: "readonly",
+                        badge_text: "READ-ONLY · 0 FILES MODIFIED",
+                        headline: head,
+                        subtext: "${timing} · Inspected /Applications directly in pure Blood without altering any app.",
+                        footer_note: "Read-only inspection — nothing was deleted or modified; code signatures stay intact.",
+                        rows,
+                    }, color)?
+                    if act is .Rescan {
+                        force_rescan = true
+                        sess.slim_report = .None
+                        continue
+                    }
+                    return 0u8
                 }
-                let head: str = if rep.candidates.is_empty() {
-                    "No universal (fat) apps found — 0 bytes wasted on Intel slices"
-                } else {
-                    "${format_bytes(rep.total_reclaimable_bytes, binary)} of Intel x86_64 slices across ${rep.candidates.len()} universal app(s)"
-                }
-                tui_result_screen(ResultScreen {
-                    title: "bowie slim · Mach-O universal inspection",
-                    badge_kind: "readonly",
-                    badge_text: "READ-ONLY · 0 FILES MODIFIED",
-                    headline: head,
-                    subtext: "Scanned /Applications and ~/Applications directly in pure Blood without altering any app.",
-                    footer_note: "Read-only inspection complete — nothing was deleted or modified; Apple code signatures stay intact.",
-                    rows,
-                }, color)?
-                return 0u8
             }
             if is_tty && !json { scan_progress_start("Inspecting Mach-O universal binaries", color)? }
-            let rep: SlimReport = scan_slim(home)
+            let rep: SlimReport = scan_slim_cached(home, now_secs, true, mut sess.disk)
             if is_tty && !json { scan_progress_clear()? }
             if json {
                 emit_json<SlimReport>(rep, true)?
@@ -422,125 +460,165 @@ priv fn dispatch_cli_inner(app: BowieCli, ui: UiContext) -> u8 needs { std.sys.F
                 std.sys.Stdio.eprintln("bowie: unknown clean category '${sanitize_terminal_text(cat_str)}' (expected: all, junk, dev, ai, browsers, trash)")
                 return 2u8
             }
-            if in_tui && !dry_run && !force && !json {
-                tui_draw_loading("bowie clean", "Scanning system, dev, AI & browser caches...", color)?
-            } else if is_tty && !json && !in_tui {
-                scan_progress_start("Scanning ${cat.label()} targets", color)?
-            }
-            let plan: CleanPlan = scan_clean(home, cat, ignore_list.view_of(), false)
-            if is_tty && !json && !in_tui { scan_progress_clear()? }
+            let force_rescan: bool = false
+            loop {
+                let t0: u64 = std.sys.Clock.now()
+                let from_sess: bool = false
+                let plan: CleanPlan = if in_tui && !dry_run && !force && !json && (cat is .All) && !force_rescan {
+                    match sess.clean_plan {
+                        .Some(p) => {
+                            from_sess = true
+                            p.clone()
+                        },
+                        .None => {
+                            tui_draw_loading("bowie clean", "Scanning system, dev, AI & browser caches...", color)?
+                            let p: CleanPlan = scan_clean_cached(home, cat, ignore_list.view_of(), false, .Enabled { now_secs }, mut sess.disk)
+                            sess.clean_plan = .Some(p.clone())
+                            p
+                        },
+                    }
+                } else {
+                    if in_tui && !dry_run && !force && !json {
+                        tui_draw_loading("bowie clean", "Rescanning system, dev, AI & browser caches...", color)?
+                    } else if is_tty && !json && !in_tui {
+                        scan_progress_start("Scanning ${cat.label()} targets", color)?
+                    }
+                    let cpol: CachePolicy = if force_rescan { .Disabled } else { .Enabled { now_secs } }
+                    let p: CleanPlan = scan_clean_cached(home, cat, ignore_list.view_of(), false, cpol, mut sess.disk)
+                    if is_tty && !json && !in_tui { scan_progress_clear()? }
+                    if in_tui && (cat is .All) { sess.clean_plan = .Some(p.clone()) }
+                    p
+                }
+                let ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000
+                let timing: str = if from_sess || ms < 30 { "⚡ cached (${ms} ms)" } else { "scanned in ${ms} ms" }
 
-            if plan.candidates.is_empty() {
+                if plan.candidates.is_empty() {
+                    if json {
+                        emit_json<CleanReport>(CleanReport {
+                            dry_run,
+                            removed_count: 0,
+                            skipped_count: 0,
+                            failed_count: 0,
+                            total_bytes_freed: 0,
+                            results: [],
+                        }, true)?
+                    } else if in_tui {
+                        let act: ResultAction = tui_result_screen(ResultScreen {
+                            title: "bowie clean",
+                            badge_kind: "done",
+                            badge_text: "ALREADY CLEAN",
+                            headline: "0 bytes of cleanable caches found",
+                            subtext: "${timing} · All scanned system, dev, AI, and browser caches are empty.",
+                            footer_note: "0 files modified.",
+                            rows: [],
+                        }, color)?
+                        if act is .Rescan {
+                            force_rescan = true
+                            sess.clean_plan = .None
+                            continue
+                        }
+                    } else {
+                        write_out_str(render_clean_plan(plan, home, ropts))?
+                    }
+                    return 0u8
+                }
+                let proceed: bool = if dry_run || force {
+                    true
+                } else if in_tui && !json {
+                    let items: Vec<ChecklistItem> = []
+                    let sel: Vec<bool> = []
+                    for c in plan.candidates {
+                        items.push(ChecklistItem {
+                            label: c.label.clone(),
+                            detail: "${c.category} · ${shorten_home(c.path, home)} (${c.items} files)",
+                            size: c.size,
+                            tag: c.category.clone(),
+                        })
+                        sel.push(c.selected)
+                    }
+                    let act: ChecklistAction = tui_checklist(ChecklistSpec {
+                        title: "bowie clean · select caches to clear",
+                        subtitle: "${timing} · Toggle with Space, Enter to confirm, r to rescan disk.",
+                        badge_text: "PREVIEW · NOTHING DELETED YET",
+                        confirm_title: "Confirm Cache Cleanup",
+                        destination_note: "Rebuildable caches will be cleared safely (protected apps & ignored paths are untouched).",
+                        allow_select_all: true,
+                    }, items.view_of(), mut sel, ropts)?
+                    if act is .Rescan {
+                        force_rescan = true
+                        sess.clean_plan = .None
+                        continue
+                    }
+                    for i in 0..plan.candidates.len() { plan.candidates[i].selected = sel[i] }
+                    act is .Proceed
+                } else {
+                    std.sys.Stdio.eprintln("bowie: non-interactive or --json clean requires --dry-run or --force")
+                    return 2u8
+                }
+                if !proceed {
+                    if !in_tui { write_out_str(dim(color, "Cancelled. No files were removed.\n"))? }
+                    return 0u8
+                }
+                if in_tui && !dry_run {
+                    tui_draw_loading("bowie clean", "Clearing selected rebuildable caches...", color)?
+                }
+                let logger: OpLogger = OpLogger.start(log_dir, "clean", OpLogMode { dry_run, enabled: oplog_on }, pid)
+                let rep: CleanReport = execute_clean(plan, home, ignore_list.view_of(), dry_run, trash_dir, mut logger)
+                if !dry_run && rep.removed_count > 0 {
+                    for r in rep.results {
+                        if r.action == "REMOVED" { session_invalidate_path(mut sess, r.path) }
+                    }
+                }
                 if json {
-                    emit_json<CleanReport>(CleanReport {
-                        dry_run,
-                        removed_count: 0,
-                        skipped_count: 0,
-                        failed_count: 0,
-                        total_bytes_freed: 0,
-                        results: [],
-                    }, true)?
+                    emit_json<CleanReport>(rep, true)?
                 } else if in_tui {
-                    tui_result_screen(ResultScreen {
-                        title: "bowie clean",
-                        badge_kind: "done",
-                        badge_text: "ALREADY CLEAN",
-                        headline: "0 bytes of cleanable caches found",
-                        subtext: "All scanned system, dev, AI, and browser cache directories are empty.",
-                        footer_note: "0 files modified.",
-                        rows: [],
+                    let rows: Vec<ResultRow> = []
+                    for r in rep.results {
+                        let ic: str = if r.action == "REMOVED" { green(color, "✓") }
+                            else if r.action == "FAILED" { red(color, "✗") }
+                            else { dim(color, "·") }
+                        let det: str = if r.reason.is_empty() {
+                            "${r.action} · ${shorten_home(r.path, home)}"
+                        } else {
+                            "${r.action} (${r.reason}) · ${shorten_home(r.path, home)}"
+                        }
+                        rows.push(ResultRow {
+                            icon: ic,
+                            label: r.label.clone(),
+                            right: if r.bytes_freed > 0 { format_bytes(r.bytes_freed, binary) } else { r.action.clone() },
+                            detail: det,
+                        })
+                    }
+                    let badge_k: str = if rep.failed_count > 0 { "warn" } else { "done" }
+                    let badge_t: str = if rep.failed_count > 0 { "COMPLETE WITH ERRORS" } else { "✓ CLEAN COMPLETE" }
+                    let _ = tui_result_screen(ResultScreen {
+                        title: "bowie clean · results",
+                        badge_kind: badge_k,
+                        badge_text: badge_t,
+                        headline: "Freed ${format_bytes(rep.total_bytes_freed, binary)} across ${rep.removed_count} target(s)",
+                        subtext: "Removed: ${rep.removed_count} · Skipped: ${rep.skipped_count} · Failed: ${rep.failed_count}",
+                        footer_note: "Recorded to 0600 audit history (cache invalidated automatically).",
+                        rows,
                     }, color)?
                 } else {
-                    write_out_str(render_clean_plan(plan, home, ropts))?
-                }
-                return 0u8
-            }
-            let proceed: bool = if dry_run || force {
-                true
-            } else if in_tui && !json {
-                let items: Vec<ChecklistItem> = []
-                let sel: Vec<bool> = []
-                for c in plan.candidates {
-                    items.push(ChecklistItem {
-                        label: c.label.clone(),
-                        detail: "${c.category} · ${shorten_home(c.path, home)} (${c.items} files)",
-                        size: c.size,
-                        tag: c.category.clone(),
-                    })
-                    sel.push(c.selected)
-                }
-                let ok: bool = tui_checklist(ChecklistSpec {
-                    title: "bowie clean · select caches to clear",
-                    subtitle: "Toggle targets with Space, then press Enter to review & confirm removal.",
-                    badge_text: "PREVIEW · NOTHING DELETED YET",
-                    confirm_title: "Confirm Cache Cleanup",
-                    destination_note: "Rebuildable caches will be cleared safely (protected apps & ignored paths are untouched).",
-                    allow_select_all: true,
-                }, items.view_of(), mut sel, ropts)?
-                for i in 0..plan.candidates.len() { plan.candidates[i].selected = sel[i] }
-                ok
-            } else {
-                std.sys.Stdio.eprintln("bowie: non-interactive or --json clean requires --dry-run or --force")
-                return 2u8
-            }
-            if !proceed {
-                if !in_tui { write_out_str(dim(color, "Cancelled. No files were removed.\n"))? }
-                return 0u8
-            }
-            if in_tui && !dry_run {
-                tui_draw_loading("bowie clean", "Clearing selected rebuildable caches...", color)?
-            }
-            let logger: OpLogger = OpLogger.start(log_dir, "clean", OpLogMode { dry_run, enabled: oplog_on }, pid)
-            let rep: CleanReport = execute_clean(plan, home, ignore_list.view_of(), dry_run, trash_dir, mut logger)
-            if json {
-                emit_json<CleanReport>(rep, true)?
-            } else if in_tui {
-                let rows: Vec<ResultRow> = []
-                for r in rep.results {
-                    let ic: str = if r.action == "REMOVED" { green(color, "✓") }
-                        else if r.action == "FAILED" { red(color, "✗") }
-                        else { dim(color, "·") }
-                    let det: str = if r.reason.is_empty() {
-                        "${r.action} · ${shorten_home(r.path, home)}"
+                    write_out_str(render_clean_report(rep, ropts))?
+                    let sz: str = format_bytes(rep.total_bytes_freed, binary)
+                    let title: str = if dry_run { "dry-run summary" } else { "clean complete" }
+                    let head: str = if dry_run {
+                        "${bold(color, green(color, sz))} reclaimable across ${rep.removed_count} target(s)"
                     } else {
-                        "${r.action} (${r.reason}) · ${shorten_home(r.path, home)}"
+                        "${bold(color, green(color, sz))} freed across ${rep.removed_count} target(s)"
                     }
-                    rows.push(ResultRow {
-                        icon: ic,
-                        label: r.label.clone(),
-                        right: if r.bytes_freed > 0 { format_bytes(r.bytes_freed, binary) } else { r.action.clone() },
-                        detail: det,
-                    })
+                    let det: str = "skipped: ${rep.skipped_count} · failed: ${rep.failed_count}"
+                    let hint: str = if dry_run {
+                        "Next: 'bowie clean' (interactive) or 'bowie clean --force'"
+                    } else {
+                        "Audit log: run 'bowie history' to inspect recorded runs"
+                    }
+                    write_out_str(render_summary_card(SummaryCard { title, headline: head, detail: det, hint }, color))?
                 }
-                let badge_k: str = if rep.failed_count > 0 { "warn" } else { "done" }
-                let badge_t: str = if rep.failed_count > 0 { "COMPLETE WITH ERRORS" } else { "✓ CLEAN COMPLETE" }
-                tui_result_screen(ResultScreen {
-                    title: "bowie clean · results",
-                    badge_kind: badge_k,
-                    badge_text: badge_t,
-                    headline: "Freed ${format_bytes(rep.total_bytes_freed, binary)} across ${rep.removed_count} target(s)",
-                    subtext: "Removed: ${rep.removed_count} · Skipped: ${rep.skipped_count} · Failed: ${rep.failed_count}",
-                    footer_note: "Recorded to 0600 audit history (open Audit History to inspect).",
-                    rows,
-                }, color)?
-            } else {
-                write_out_str(render_clean_report(rep, ropts))?
-                let sz: str = format_bytes(rep.total_bytes_freed, binary)
-                let title: str = if dry_run { "dry-run summary" } else { "clean complete" }
-                let head: str = if dry_run {
-                    "${bold(color, green(color, sz))} reclaimable across ${rep.removed_count} target(s)"
-                } else {
-                    "${bold(color, green(color, sz))} freed across ${rep.removed_count} target(s)"
-                }
-                let det: str = "skipped: ${rep.skipped_count} · failed: ${rep.failed_count}"
-                let hint: str = if dry_run {
-                    "Next: 'bowie clean' (interactive) or 'bowie clean --force'"
-                } else {
-                    "Audit log: run 'bowie history' to inspect recorded runs"
-                }
-                write_out_str(render_summary_card(SummaryCard { title, headline: head, detail: det, hint }, color))?
+                return if rep.failed_count > 0 { 1u8 } else { 0u8 }
             }
-            if rep.failed_count > 0 { 1u8 } else { 0u8 }
         },
         .Purge { path, days, dry_run, force, json } => {
             let roots: Vec<str> = try { resolve_purge_roots(path, config_dir, home)? } catch {
@@ -554,119 +632,158 @@ priv fn dispatch_cli_inner(app: BowieCli, ui: UiContext) -> u8 needs { std.sys.F
                 },
             }
             let min_days: u64 = days ?? cfg.purge_min_age_days
-            if in_tui && !dry_run && !force && !json {
-                tui_draw_loading("bowie purge", "Scanning developer folders for stale build artifacts...", color)?
-            } else if is_tty && !json && !in_tui {
-                scan_progress_start("Scanning project build artifacts", color)?
-            }
-            let plan: PurgePlan = scan_purge(roots.view_of(), home, ignore_list.view_of(), min_days, cfg.max_scan_depth)
-            if is_tty && !json && !in_tui { scan_progress_clear()? }
+            let force_rescan: bool = false
+            loop {
+                let t0: u64 = std.sys.Clock.now()
+                let from_sess: bool = false
+                let plan: PurgePlan = if in_tui && !dry_run && !force && !json && (path is .None) && !force_rescan {
+                    match sess.purge_plan {
+                        .Some(p) => {
+                            from_sess = true
+                            p.clone()
+                        },
+                        .None => {
+                            tui_draw_loading("bowie purge", "Scanning developer folders for stale build artifacts...", color)?
+                            let p: PurgePlan = scan_purge_cached(roots.view_of(), home, ignore_list.view_of(), min_days, cfg.max_scan_depth, true, mut sess.disk)
+                            sess.purge_plan = .Some(p.clone())
+                            p
+                        },
+                    }
+                } else {
+                    if in_tui && !dry_run && !force && !json {
+                        tui_draw_loading("bowie purge", "Rescanning developer folders from disk...", color)?
+                    } else if is_tty && !json && !in_tui {
+                        scan_progress_start("Scanning project build artifacts", color)?
+                    }
+                    let p: PurgePlan = scan_purge_cached(roots.view_of(), home, ignore_list.view_of(), min_days, cfg.max_scan_depth, !force_rescan, mut sess.disk)
+                    if is_tty && !json && !in_tui { scan_progress_clear()? }
+                    if in_tui && (path is .None) { sess.purge_plan = .Some(p.clone()) }
+                    p
+                }
+                let ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000
+                let timing: str = if from_sess || ms < 40 { "⚡ cached (${ms} ms)" } else { "scanned in ${ms} ms" }
 
-            if plan.candidates.is_empty() {
+                if plan.candidates.is_empty() {
+                    if json {
+                        emit_json<PurgeReport>(PurgeReport {
+                            dry_run,
+                            removed_count: 0,
+                            skipped_count: 0,
+                            failed_count: 0,
+                            total_bytes_freed: 0,
+                            results: [],
+                        }, true)?
+                    } else if in_tui {
+                        let act: ResultAction = tui_result_screen(ResultScreen {
+                            title: "bowie purge",
+                            badge_kind: "done",
+                            badge_text: "NO STALE ARTIFACTS",
+                            headline: "No purgeable build folders found",
+                            subtext: "${timing} · Guarded items skipped for safety: ${plan.guarded.len()}",
+                            footer_note: "0 files modified.",
+                            rows: [],
+                        }, color)?
+                        if act is .Rescan {
+                            force_rescan = true
+                            sess.purge_plan = .None
+                            continue
+                        }
+                    } else {
+                        write_out_str(render_purge_plan(plan, home, ropts))?
+                    }
+                    return 0u8
+                }
+                let proceed: bool = if dry_run || force {
+                    true
+                } else if in_tui && !json {
+                    let items: Vec<ChecklistItem> = []
+                    let sel: Vec<bool> = []
+                    for c in plan.candidates {
+                        let age_tag: str = "${c.age_days}d"
+                        items.push(ChecklistItem {
+                            label: "${c.project_name}/${c.artifact_name}",
+                            detail: "${shorten_home(c.path, home)} · ${c.files} files · last active ${c.age_days}d ago",
+                            size: c.size,
+                            tag: age_tag,
+                        })
+                        sel.push(c.selected)
+                    }
+                    let act: ChecklistAction = tui_checklist(ChecklistSpec {
+                        title: "bowie purge · stale build artifacts",
+                        subtitle: "${timing} · Older than ${min_days}d preselected (${plan.guarded.len()} guarded protected).",
+                        badge_text: "PREVIEW · NOTHING DELETED YET",
+                        confirm_title: "Confirm Artifact Purge",
+                        destination_note: "Selected build folders will be removed (re-checked for git-tracked files & keypairs first).",
+                        allow_select_all: true,
+                    }, items.view_of(), mut sel, ropts)?
+                    if act is .Rescan {
+                        force_rescan = true
+                        sess.purge_plan = .None
+                        continue
+                    }
+                    for i in 0..plan.candidates.len() { plan.candidates[i].selected = sel[i] }
+                    act is .Proceed
+                } else {
+                    std.sys.Stdio.eprintln("bowie: non-interactive or --json purge requires --dry-run or --force")
+                    return 2u8
+                }
+                if !proceed {
+                    if !in_tui { write_out_str(dim(color, "Cancelled. No artifacts were removed.\n"))? }
+                    return 0u8
+                }
+                if in_tui && !dry_run {
+                    tui_draw_loading("bowie purge", "Removing selected build artifacts...", color)?
+                }
+                let logger: OpLogger = OpLogger.start(log_dir, "purge", OpLogMode { dry_run, enabled: oplog_on }, pid)
+                let rep: PurgeReport = execute_purge(plan, home, ignore_list.view_of(), dry_run, trash_dir, mut logger)
+                if !dry_run && rep.removed_count > 0 {
+                    for r in rep.results {
+                        if r.action == "REMOVED" { session_invalidate_path(mut sess, r.path) }
+                    }
+                }
                 if json {
-                    emit_json<PurgeReport>(PurgeReport {
-                        dry_run,
-                        removed_count: 0,
-                        skipped_count: 0,
-                        failed_count: 0,
-                        total_bytes_freed: 0,
-                        results: [],
-                    }, true)?
+                    emit_json<PurgeReport>(rep, true)?
                 } else if in_tui {
-                    tui_result_screen(ResultScreen {
-                        title: "bowie purge",
-                        badge_kind: "done",
-                        badge_text: "NO STALE ARTIFACTS",
-                        headline: "No purgeable build folders found",
-                        subtext: "Guarded items skipped for safety: ${plan.guarded.len()}",
-                        footer_note: "0 files modified.",
-                        rows: [],
+                    let rows: Vec<ResultRow> = []
+                    for r in rep.results {
+                        let ic: str = if r.action == "REMOVED" { green(color, "✓") }
+                            else if r.action == "FAILED" { red(color, "✗") }
+                            else { dim(color, "·") }
+                        rows.push(ResultRow {
+                            icon: ic,
+                            label: r.label.clone(),
+                            right: if r.bytes_freed > 0 { format_bytes(r.bytes_freed, binary) } else { r.action.clone() },
+                            detail: "${r.action} · ${shorten_home(r.path, home)}",
+                        })
+                    }
+                    let _ = tui_result_screen(ResultScreen {
+                        title: "bowie purge · results",
+                        badge_kind: if rep.failed_count > 0 { "warn" } else { "done" },
+                        badge_text: if rep.failed_count > 0 { "COMPLETE WITH ERRORS" } else { "✓ PURGE COMPLETE" },
+                        headline: "Freed ${format_bytes(rep.total_bytes_freed, binary)} across ${rep.removed_count} artifact(s)",
+                        subtext: "Removed: ${rep.removed_count} · Skipped: ${rep.skipped_count} · Guarded: ${plan.guarded.len()} · Failed: ${rep.failed_count}",
+                        footer_note: "Recorded to 0600 audit history (cache invalidated automatically).",
+                        rows,
                     }, color)?
                 } else {
-                    write_out_str(render_purge_plan(plan, home, ropts))?
+                    if dry_run { write_out_str(render_purge_plan(plan, home, ropts))? }
+                    let sz: str = format_bytes(rep.total_bytes_freed, binary)
+                    let title: str = if dry_run { "purge preview" } else { "purge complete" }
+                    let head: str = if dry_run {
+                        "${bold(color, green(color, sz))} reclaimable across ${rep.removed_count} artifact(s)"
+                    } else {
+                        "${bold(color, green(color, sz))} freed across ${rep.removed_count} artifact(s)"
+                    }
+                    let det: str = "skipped: ${rep.skipped_count} · guarded: ${plan.guarded.len()} · failed: ${rep.failed_count}"
+                    let hint: str = if dry_run {
+                        "Next: 'bowie purge' (interactive) or 'bowie purge --force'"
+                    } else {
+                        "Audit log: run 'bowie history' to inspect recorded runs"
+                    }
+                    write_out_str(render_summary_card(SummaryCard { title, headline: head, detail: det, hint }, color))?
                 }
-                return 0u8
+                return if rep.failed_count > 0 { 1u8 } else { 0u8 }
             }
-            let proceed: bool = if dry_run || force {
-                true
-            } else if in_tui && !json {
-                let items: Vec<ChecklistItem> = []
-                let sel: Vec<bool> = []
-                for c in plan.candidates {
-                    let age_tag: str = "${c.age_days}d"
-                    items.push(ChecklistItem {
-                        label: "${c.project_name}/${c.artifact_name}",
-                        detail: "${shorten_home(c.path, home)} · ${c.files} files · last active ${c.age_days}d ago",
-                        size: c.size,
-                        tag: age_tag,
-                    })
-                    sel.push(c.selected)
-                }
-                let ok: bool = tui_checklist(ChecklistSpec {
-                    title: "bowie purge · stale build artifacts",
-                    subtitle: "Items older than ${min_days}d are preselected (${plan.guarded.len()} guarded items automatically protected).",
-                    badge_text: "PREVIEW · NOTHING DELETED YET",
-                    confirm_title: "Confirm Artifact Purge",
-                    destination_note: "Selected build folders will be removed (re-checked for git-tracked files & keypairs first).",
-                    allow_select_all: true,
-                }, items.view_of(), mut sel, ropts)?
-                for i in 0..plan.candidates.len() { plan.candidates[i].selected = sel[i] }
-                ok
-            } else {
-                std.sys.Stdio.eprintln("bowie: non-interactive or --json purge requires --dry-run or --force")
-                return 2u8
-            }
-            if !proceed {
-                if !in_tui { write_out_str(dim(color, "Cancelled. No artifacts were removed.\n"))? }
-                return 0u8
-            }
-            if in_tui && !dry_run {
-                tui_draw_loading("bowie purge", "Removing selected build artifacts...", color)?
-            }
-            let logger: OpLogger = OpLogger.start(log_dir, "purge", OpLogMode { dry_run, enabled: oplog_on }, pid)
-            let rep: PurgeReport = execute_purge(plan, home, ignore_list.view_of(), dry_run, trash_dir, mut logger)
-            if json {
-                emit_json<PurgeReport>(rep, true)?
-            } else if in_tui {
-                let rows: Vec<ResultRow> = []
-                for r in rep.results {
-                    let ic: str = if r.action == "REMOVED" { green(color, "✓") }
-                        else if r.action == "FAILED" { red(color, "✗") }
-                        else { dim(color, "·") }
-                    rows.push(ResultRow {
-                        icon: ic,
-                        label: r.label.clone(),
-                        right: if r.bytes_freed > 0 { format_bytes(r.bytes_freed, binary) } else { r.action.clone() },
-                        detail: "${r.action} · ${shorten_home(r.path, home)}",
-                    })
-                }
-                tui_result_screen(ResultScreen {
-                    title: "bowie purge · results",
-                    badge_kind: if rep.failed_count > 0 { "warn" } else { "done" },
-                    badge_text: if rep.failed_count > 0 { "COMPLETE WITH ERRORS" } else { "✓ PURGE COMPLETE" },
-                    headline: "Freed ${format_bytes(rep.total_bytes_freed, binary)} across ${rep.removed_count} artifact(s)",
-                    subtext: "Removed: ${rep.removed_count} · Skipped: ${rep.skipped_count} · Guarded: ${plan.guarded.len()} · Failed: ${rep.failed_count}",
-                    footer_note: "Recorded to 0600 audit history.",
-                    rows,
-                }, color)?
-            } else {
-                if dry_run { write_out_str(render_purge_plan(plan, home, ropts))? }
-                let sz: str = format_bytes(rep.total_bytes_freed, binary)
-                let title: str = if dry_run { "purge preview" } else { "purge complete" }
-                let head: str = if dry_run {
-                    "${bold(color, green(color, sz))} reclaimable across ${rep.removed_count} artifact(s)"
-                } else {
-                    "${bold(color, green(color, sz))} freed across ${rep.removed_count} artifact(s)"
-                }
-                let det: str = "skipped: ${rep.skipped_count} · guarded: ${plan.guarded.len()} · failed: ${rep.failed_count}"
-                let hint: str = if dry_run {
-                    "Next: 'bowie purge' (interactive) or 'bowie purge --force'"
-                } else {
-                    "Audit log: run 'bowie history' to inspect recorded runs"
-                }
-                write_out_str(render_summary_card(SummaryCard { title, headline: head, detail: det, hint }, color))?
-            }
-            if rep.failed_count > 0 { 1u8 } else { 0u8 }
         },
         .Analyze { path, top, json, no_interactive } => {
             let target: str = match path {
@@ -683,16 +800,16 @@ priv fn dispatch_cli_inner(app: BowieCli, ui: UiContext) -> u8 needs { std.sys.F
                 .None => if json { 0 } else { 50 },
             }
             if json {
-                let rep: AnalyzeReport = analyze_path(target, ignore_list.view_of(), top_n, 10_000_000)
+                let rep: AnalyzeReport = analyze_path_cached(target, ignore_list.view_of(), top_n, 10_000_000, now_secs, true, mut sess.analyze_reports, mut sess.disk)
                 emit_json<AnalyzeReport>(rep, true)?
                 return if rep.scan_status == "unavailable" { 1u8 } else { 0u8 }
             }
             if in_tui && !no_interactive {
                 let logger: OpLogger = OpLogger.start(log_dir, "analyze", OpLogMode { dry_run: false, enabled: oplog_on }, pid)
-                run_interactive_analyze(target, home, trash_dir, ignore_list.view_of(), top_n, ropts, mut logger)?
+                run_interactive_analyze(target, home, trash_dir, ignore_list.view_of(), top_n, ropts, mut logger, mut sess)?
                 return 0u8
             }
-            let rep: AnalyzeReport = analyze_path(target, ignore_list.view_of(), top_n, 10_000_000)
+            let rep: AnalyzeReport = analyze_path_cached(target, ignore_list.view_of(), top_n, 10_000_000, now_secs, true, mut sess.analyze_reports, mut sess.disk)
             write_out_str(render_analyze_report(rep, home, ropts))?
             if rep.scan_status == "unavailable" { 1u8 } else { 0u8 }
         },
@@ -713,7 +830,7 @@ priv fn dispatch_cli_inner(app: BowieCli, ui: UiContext) -> u8 needs { std.sys.F
                         results: [],
                     }, true)?
                 } else if in_tui {
-                    tui_result_screen(ResultScreen {
+                    let _ = tui_result_screen(ResultScreen {
                         title: "bowie installer",
                         badge_kind: "done",
                         badge_text: "NO INSTALLERS FOUND",
@@ -746,7 +863,7 @@ priv fn dispatch_cli_inner(app: BowieCli, ui: UiContext) -> u8 needs { std.sys.F
                 } else {
                     "Selected installers will be moved safely to Trash (recoverable via Finder Put Back)."
                 }
-                let ok: bool = tui_checklist(ChecklistSpec {
+                let act: ChecklistAction = tui_checklist(ChecklistSpec {
                     title: "bowie installer · leftover packages",
                     subtitle: "Review installers (.iso/.zip start unchecked by default). Space to toggle, Enter to confirm.",
                     badge_text: if permanent { "PERMANENT" } else { "MOVES TO TRASH" },
@@ -755,7 +872,7 @@ priv fn dispatch_cli_inner(app: BowieCli, ui: UiContext) -> u8 needs { std.sys.F
                     allow_select_all: true,
                 }, items.view_of(), mut sel, ropts)?
                 for i in 0..plan.candidates.len() { plan.candidates[i].selected = sel[i] }
-                ok
+                act is .Proceed
             } else {
                 std.sys.Stdio.eprintln("bowie: non-interactive or --json installer cleanup requires --dry-run or --force")
                 return 2u8
@@ -787,7 +904,7 @@ priv fn dispatch_cli_inner(app: BowieCli, ui: UiContext) -> u8 needs { std.sys.F
                     })
                 }
                 let verb: str = if permanent { "Removed" } else { "Moved to Trash" }
-                tui_result_screen(ResultScreen {
+                let _ = tui_result_screen(ResultScreen {
                     title: "bowie installer · results",
                     badge_kind: if rep.failed_count > 0 { "warn" } else { "done" },
                     badge_text: if rep.failed_count > 0 { "COMPLETE WITH ERRORS" } else { "✓ COMPLETE" },
@@ -839,7 +956,7 @@ priv fn dispatch_cli_inner(app: BowieCli, ui: UiContext) -> u8 needs { std.sys.F
                     },
                 ]
                 let sel: Vec<bool> = [true, true]
-                let ok: bool = tui_checklist(ChecklistSpec {
+                let act: ChecklistAction = tui_checklist(ChecklistSpec {
                     title: "bowie optimize · refresh OS caches",
                     subtitle: "Bounded safe refreshes only (never generates memory pressure or thins Time Machine snapshots).",
                     badge_text: "CONFIRM BEFORE RUNNING",
@@ -847,7 +964,7 @@ priv fn dispatch_cli_inner(app: BowieCli, ui: UiContext) -> u8 needs { std.sys.F
                     destination_note: "Runs only the checked OS cache refresh commands (no user files are deleted).",
                     allow_select_all: true,
                 }, items.view_of(), mut sel, ropts)?
-                if !ok { return 0u8 }
+                if !(act is .Proceed) { return 0u8 }
 
                 tui_draw_loading("bowie optimize", "Running selected OS cache refreshes...", color)?
                 let chosen: OptimizeTarget = if sel[0] && sel[1] { .All }
@@ -867,7 +984,7 @@ priv fn dispatch_cli_inner(app: BowieCli, ui: UiContext) -> u8 needs { std.sys.F
                         detail: r.detail.clone(),
                     })
                 }
-                tui_result_screen(ResultScreen {
+                let _ = tui_result_screen(ResultScreen {
                     title: "bowie optimize · results",
                     badge_kind: "done",
                     badge_text: "✓ OPTIMIZE COMPLETE",
@@ -889,75 +1006,103 @@ priv fn dispatch_cli_inner(app: BowieCli, ui: UiContext) -> u8 needs { std.sys.F
         },
         .Uninstall { app: app_arg, list, with_data, permanent, dry_run, force, json } => {
             if in_tui && (app_arg is .None) && !list && !json {
-                tui_draw_loading("bowie uninstall", "Discovering installed applications & bundle metadata...", color)?
-                let apps: Vec<InstalledApp> = discover_installed_apps(home, ignore_list.view_of(), true)
-                let Some(picked_app) = tui_pick_uninstall_app(apps.view_of(), ropts)? else {
-                    return 0u8
-                }
-                let plan: UninstallPlan = plan_uninstall(picked_app, home, with_data, ignore_list.view_of())
-                if !plan.refused_reason.is_empty() {
-                    tui_result_screen(ResultScreen {
-                        title: "bowie uninstall · protected",
-                        badge_kind: "warn",
-                        badge_text: "REFUSED",
-                        headline: "Cannot uninstall ${plan.app.name}",
-                        subtext: plan.refused_reason.clone(),
-                        footer_note: "0 files modified.",
-                        rows: [],
+                let force_rescan: bool = false
+                loop {
+                    let t0: u64 = std.sys.Clock.now()
+                    let from_sess: bool = false
+                    let apps: Vec<InstalledApp> = match sess.installed_apps {
+                        .Some(a) if !force_rescan => {
+                            from_sess = true
+                            a.clone()
+                        },
+                        _ => {
+                            tui_draw_loading("bowie uninstall", "Discovering installed applications & bundle sizes (cached by mtime)...", color)?
+                            let upol: CachePolicy = if force_rescan { .Disabled } else { .Enabled { now_secs } }
+                            let fresh: Vec<InstalledApp> = discover_installed_apps_cached(home, ignore_list.view_of(), true, upol, mut sess.disk)
+                            sess.installed_apps = .Some(fresh.clone())
+                            fresh
+                        },
+                    }
+                    let ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000
+                    let timing: str = if from_sess || ms < 40 { "⚡ cached (${ms} ms) · Select an app to review" } else { "scanned in ${ms} ms · cached for next open" }
+                    let picked_app: InstalledApp = match tui_pick_uninstall_app(apps.view_of(), ropts, timing)? {
+                        .Picked { app: pa } => pa,
+                        .Rescan => {
+                            force_rescan = true
+                            sess.installed_apps = .None
+                            continue
+                        },
+                        .Cancel => return 0u8,
+                    }
+                    let plan: UninstallPlan = plan_uninstall(picked_app, home, with_data, ignore_list.view_of())
+                    if !plan.refused_reason.is_empty() {
+                        let _ = tui_result_screen(ResultScreen {
+                            title: "bowie uninstall · protected",
+                            badge_kind: "warn",
+                            badge_text: "REFUSED",
+                            headline: "Cannot uninstall ${plan.app.name}",
+                            subtext: plan.refused_reason.clone(),
+                            footer_note: "0 files modified.",
+                            rows: [],
+                        }, color)?
+                        return 1u8
+                    }
+                    let previews: Vec<str> = []
+                    let extra: u64 = 0
+                    for p in plan.app_files {
+                        if previews.len() < 6 { previews.push(shorten_home(p, home)) }
+                        else { extra += 1 }
+                    }
+                    let ok: bool = tui_confirm_modal(ConfirmModalSpec {
+                        title: "Confirm Uninstall: ${plan.app.name}",
+                        headline: "${plan.app_files.len()} path(s) · ${format_bytes(plan.total_size, binary)}",
+                        destination: if permanent {
+                            "Permanently removes bundle and listed caches (--permanent)."
+                        } else {
+                            "Moves app bundle and leftover caches safely to Trash (recoverable)."
+                        },
+                        preview_lines: previews,
+                        extra_count: extra,
                     }, color)?
-                    return 1u8
-                }
-                let previews: Vec<str> = []
-                let extra: u64 = 0
-                for p in plan.app_files {
-                    if previews.len() < 6 { previews.push(shorten_home(p, home)) }
-                    else { extra += 1 }
-                }
-                let ok: bool = tui_confirm_modal(ConfirmModalSpec {
-                    title: "Confirm Uninstall: ${plan.app.name}",
-                    headline: "${plan.app_files.len()} path(s) · ${format_bytes(plan.total_size, binary)}",
-                    destination: if permanent {
-                        "Permanently removes bundle and listed caches (--permanent)."
-                    } else {
-                        "Moves app bundle and leftover caches safely to Trash (recoverable)."
-                    },
-                    preview_lines: previews,
-                    extra_count: extra,
-                }, color)?
-                if !ok { return 0u8 }
+                    if !ok { continue }
 
-                tui_draw_loading("bowie uninstall", "Moving ${plan.app.name} to Trash...", color)?
-                let logger: OpLogger = OpLogger.start(log_dir, "uninstall", OpLogMode { dry_run: false, enabled: oplog_on }, pid)
-                let umode: bowie.safety.DeleteMode = if permanent { .Permanent } else { .Trash }
-                let rep: UninstallReport = execute_uninstall(plan, ignore_list.view_of(), umode, trash_dir, mut logger)
-                let rows: Vec<ResultRow> = []
-                for r in rep.results {
-                    let ic: str = if r.action == "TRASHED" { green(color, "↺") }
-                        else if r.action == "REMOVED" { green(color, "✓") }
-                        else if r.action == "FAILED" { red(color, "✗") }
-                        else { dim(color, "·") }
-                    rows.push(ResultRow {
-                        icon: ic,
-                        label: shorten_home(r.path, home),
-                        right: r.action.clone(),
-                        detail: if r.reason.is_empty() { r.path.clone() } else { "${r.reason} · ${r.path}" },
-                    })
+                    tui_draw_loading("bowie uninstall", "Moving ${plan.app.name} to Trash...", color)?
+                    let app_path_inv: str = plan.app.path.clone()
+                    let logger: OpLogger = OpLogger.start(log_dir, "uninstall", OpLogMode { dry_run: false, enabled: oplog_on }, pid)
+                    let umode: bowie.safety.DeleteMode = if permanent { .Permanent } else { .Trash }
+                    let rep: UninstallReport = execute_uninstall(plan, ignore_list.view_of(), umode, trash_dir, mut logger)
+                    if rep.removed_count > 0 {
+                        session_invalidate_path(mut sess, app_path_inv)
+                    }
+                    let rows: Vec<ResultRow> = []
+                    for r in rep.results {
+                        let ic: str = if r.action == "TRASHED" { green(color, "↺") }
+                            else if r.action == "REMOVED" { green(color, "✓") }
+                            else if r.action == "FAILED" { red(color, "✗") }
+                            else { dim(color, "·") }
+                        rows.push(ResultRow {
+                            icon: ic,
+                            label: shorten_home(r.path, home),
+                            right: r.action.clone(),
+                            detail: if r.reason.is_empty() { r.path.clone() } else { "${r.reason} · ${r.path}" },
+                        })
+                    }
+                    let _ = tui_result_screen(ResultScreen {
+                        title: "bowie uninstall · results",
+                        badge_kind: if rep.failed_count > 0 || rep.removed_count == 0 { "warn" } else { "done" },
+                        badge_text: if rep.failed_count > 0 || rep.removed_count == 0 { "INCOMPLETE" } else { "✓ UNINSTALLED" },
+                        headline: "${rep.app_name}: ${rep.removed_count} item(s) · ${format_bytes(rep.total_bytes_freed, binary)}",
+                        subtext: "Processed: ${rep.removed_count} · Skipped: ${rep.skipped_count} · Failed: ${rep.failed_count}",
+                        footer_note: if permanent { "Permanently removed and logged." } else { "Recoverable from Trash · Recorded to 0600 audit history." },
+                        rows,
+                    }, color)?
+                    return if rep.failed_count > 0 { 1u8 } else { 0u8 }
                 }
-                tui_result_screen(ResultScreen {
-                    title: "bowie uninstall · results",
-                    badge_kind: if rep.failed_count > 0 || rep.removed_count == 0 { "warn" } else { "done" },
-                    badge_text: if rep.failed_count > 0 || rep.removed_count == 0 { "INCOMPLETE" } else { "✓ UNINSTALLED" },
-                    headline: "${rep.app_name}: ${rep.removed_count} item(s) · ${format_bytes(rep.total_bytes_freed, binary)}",
-                    subtext: "Processed: ${rep.removed_count} · Skipped: ${rep.skipped_count} · Failed: ${rep.failed_count}",
-                    footer_note: if permanent { "Permanently removed and logged." } else { "Recoverable from Trash · Recorded to 0600 audit history." },
-                    rows,
-                }, color)?
-                return if rep.failed_count > 0 { 1u8 } else { 0u8 }
             }
 
             if list || (app_arg is .None) {
                 if is_tty && !json { scan_progress_start("Discovering installed applications", color)? }
-                let apps: Vec<InstalledApp> = discover_installed_apps(home, ignore_list.view_of(), true)
+                let apps: Vec<InstalledApp> = discover_installed_apps_cached(home, ignore_list.view_of(), true, .Enabled { now_secs }, mut sess.disk)
                 if is_tty && !json { scan_progress_clear()? }
                 if json {
                     emit_json<Vec<InstalledApp>>(apps, true)?
@@ -1145,7 +1290,7 @@ priv fn dispatch_cli_inner(app: BowieCli, ui: UiContext) -> u8 needs { std.sys.F
                         detail: "removed: ${s.removed} · trashed: ${s.trashed} · dry-run: ${s.dry_run} · skipped: ${s.skipped} · failed: ${s.failed}",
                     })
                 }
-                tui_result_screen(ResultScreen {
+                let _ = tui_result_screen(ResultScreen {
                     title: "bowie history · audit log",
                     badge_kind: "readonly",
                     badge_text: "READ-ONLY",
@@ -1232,6 +1377,11 @@ priv fn run_interactive_menu(global: GlobalFlags) -> u8 needs { std.sys.Fs, std.
         let _ = try std.sys.Tty.restore(stdin_fd, saved)
     }
 
+    let home_opt: Option<str> = (try resolve_home()).ok()
+    let cdir: str = match home_opt { .Some(h) => resolve_cache_dir(h), .None => "" }
+    let sess: SessionCache = SessionCache { disk: load_scan_cache(cdir) }
+    defer save_scan_cache(mut sess.disk)
+
     let cursor: u64 = 0
     loop {
         let Some(cmd_name) = tui_home_menu(VERSION_TRIPLE, color, mut cursor)? else {
@@ -1242,7 +1392,8 @@ priv fn run_interactive_menu(global: GlobalFlags) -> u8 needs { std.sys.Fs, std.
         if global.binary { args.push("--binary") }
         args.push(cmd_name)
         if (try parse_cli(args.view_of())).ok() is .Some(parsed) {
-            let _ = dispatch_cli_inner(parsed, .InAltScreen)?
+            let _ = dispatch_cli_inner(parsed, .InAltScreen, mut sess)?
+            save_scan_cache(mut sess.disk)
         }
     }
 }

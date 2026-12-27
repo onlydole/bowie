@@ -1,6 +1,9 @@
-/// High-speed disk usage analyzer with hardlink deduplication, saturating arithmetic,
-/// non-UTF-8 lossless completeness tracking (`complete` / `partial` / `unavailable`),
-/// virtual kernel filesystem skipping, and JSON export.
+/// High-speed disk usage analyzer with:
+/// - Pre-compiled ignore/exclusion matcher (`CompiledIgnore`, zero per-file whitelist allocations)
+/// - Mtime-validated persistent `ScanCache` lookup & population
+/// - Bottom-up in-session directory tree memoization (instant drill-down & parent navigation!)
+/// - macOS FileProvider / CloudStorage virtual-mount guard (prevents 15s+ `fileproviderd` stalls)
+/// - Hardlink deduplication, saturating arithmetic, and non-UTF-8 completeness tracking
 namespace bowie
 
 @derive(std.Json, std.Eq, std.Show, Copy)
@@ -58,6 +61,58 @@ pub struct AnalyzeReport {
     pub large_files: Vec<LargeFile>,
 }
 
+/// Pre-normalized, pre-lowercased ignore/exclusion matcher compiled ONCE per scan
+/// so the hot file-walk loop never re-normalizes whitelist rules on every file!
+pub struct CompiledIgnore {
+    pub exact_low: Vec<str>,
+    pub prefix_low: Vec<str>,
+    pub glob_low: Vec<str>,
+    pub empty: bool,
+}
+
+/// Compiles `ignore_list` and `extra_excludes` into a fast O(1)-empty / zero-renormalize matcher.
+pub fn compile_ignore(ignore_list: [str], extra_excludes: [str]) -> CompiledIgnore {
+    let exact: Vec<str> = []
+    let prefix: Vec<str> = []
+    let globs: Vec<str> = []
+    let lists: [[str]; 2] = [ignore_list, extra_excludes]
+    for li in 0..2 {
+        let cur: [str] = lists[li]
+        for i in 0..cur.len() {
+            let w: str = cur[i]
+            if w.is_empty() || w.byte(0) != '/' { continue }
+            let norm: str = bowie.safety.normalize_lexical_path(w)
+            let low: str = bowie.safety.unwrap_data_volume_firmlink(ascii_lower(norm))
+            if w.contains("*") || w.contains("?") {
+                globs.push(low)
+            } else {
+                let p: str = if low == "/" { "/" } else { "${low}/" }
+                exact.push(low)
+                prefix.push(p)
+            }
+        }
+    }
+    let is_empty: bool = exact.is_empty() && globs.is_empty()
+    CompiledIgnore { exact_low: exact, prefix_low: prefix, glob_low: globs, empty: is_empty }
+}
+
+/// Fast path check against a pre-compiled `CompiledIgnore`.
+pub fn compiled_ignore_matches(ci: CompiledIgnore, path: str) -> bool {
+    if ci.empty { return false }
+    let low: str = bowie.safety.unwrap_data_volume_firmlink(ascii_lower(path))
+    for i in 0..ci.exact_low.len() {
+        if low == ci.exact_low[i] || low.starts_with(ci.prefix_low[i]) {
+            return true
+        }
+    }
+    for i in 0..ci.glob_low.len() {
+        if glob_match_ci(ci.glob_low[i], low) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn file_id_key(id: std.sys.FileId) -> str {
     "${id.dev}:${id.low}:${id.high}"
 }
@@ -65,6 +120,18 @@ priv fn file_id_key(id: std.sys.FileId) -> str {
 priv fn is_virtual_kernfs(path: str) -> bool {
     path == "/proc" || path == "/sys" || path == "/dev"
         || path.starts_with("/proc/") || path.starts_with("/sys/") || path.starts_with("/dev/")
+}
+
+/// Returns true for macOS FileProvider / iCloud virtual-mount directories that trigger slow
+/// kernel `fileproviderd` hydration stalls when walked indirectly from `$HOME`.
+priv fn is_slow_virtual_cloud_mount(path: str) -> bool {
+    if !(std.os.target() is .MacOs) { return false }
+    let low: str = ascii_lower(path)
+    low.ends_with("/library/cloudstorage")
+        || low.ends_with("/library/mobile documents")
+        || low.ends_with("/.spotlight-v100")
+        || low.ends_with("/.fseventsd")
+        || low == "/volumes"
 }
 
 /// Measures a path recursively without following symlinks, deduplicating hardlinks via `FileId`,
@@ -75,35 +142,70 @@ pub fn measure_tree(
     ignore_list: [str],
     max_depth: u64,
 ) -> TreeStats needs { std.sys.Fs } {
+    let ci: CompiledIgnore = compile_ignore(ignore_list, [])
     let seen_inodes: Set<str> = Set.new()
     let large_sink: Vec<LargeFile> = []
-    measure_tree_inner(root, ignore_list, [], max_depth, mut seen_inodes, mut large_sink, false, 0, false)
+    let dummy_cache: ScanCache = ScanCache { cache_dir: "", data: PersistedScanCache {} }
+    measure_tree_core(root, ci, max_depth, mut seen_inodes, mut large_sink, MeasureOpts {}, mut dummy_cache)
 }
 
 /// Measures a directory tree while skipping both `ignore_list` and explicit `extra_excludes`,
-/// and optionally skipping `is_data_protected_bundle` first-level children (for accurate
-/// `Library/Caches` previews).
+/// and optionally skipping `is_data_protected_bundle` first-level children.
 pub fn measure_tree_filtered(
     root: str,
     ignore_list: [str],
     extra_excludes: [str],
     skip_protected_bundles: bool,
 ) -> TreeStats needs { std.sys.Fs } {
+    let ci: CompiledIgnore = compile_ignore(ignore_list, extra_excludes)
     let seen_inodes: Set<str> = Set.new()
     let large_sink: Vec<LargeFile> = []
-    measure_tree_inner(root, ignore_list, extra_excludes, 0, mut seen_inodes, mut large_sink, false, 0, skip_protected_bundles)
+    let dummy_cache: ScanCache = ScanCache { cache_dir: "", data: PersistedScanCache {} }
+    measure_tree_core(
+        root,
+        ci,
+        0,
+        mut seen_inodes,
+        mut large_sink,
+        MeasureOpts { skip_protected_bundles },
+        mut dummy_cache,
+    )
 }
 
-priv fn measure_tree_inner(
+/// Cache-accelerated directory tree measurement validated against `(mtime_ns, ttl_secs)`.
+pub fn measure_tree_cached(
     root: str,
     ignore_list: [str],
     extra_excludes: [str],
+    opts: MeasureOpts,
+    mut cache: ScanCache,
+) -> TreeStats needs { std.sys.Fs } {
+    let ci: CompiledIgnore = compile_ignore(ignore_list, extra_excludes)
+    let seen_inodes: Set<str> = Set.new()
+    let large_sink: Vec<LargeFile> = []
+    measure_tree_core(root, ci, 0, mut seen_inodes, mut large_sink, opts, mut cache)
+}
+
+/// Options controlling `measure_tree_core` (avoids swappable bool parameters).
+@derive(std.Eq, std.Show, Copy)
+pub struct MeasureOpts {
+    pub collect_large: bool = false,
+    pub large_threshold: u64 = 0,
+    pub skip_protected_bundles: bool = false,
+    pub skip_cloud_mounts: bool = false,
+    pub use_cache: bool = false,
+    pub now_secs: u64 = 0,
+    pub ttl_secs: u64 = 0,
+}
+
+priv fn measure_tree_core(
+    root: str,
+    ci: CompiledIgnore,
     max_depth: u64,
     mut seen_inodes: Set<str>,
     mut large_sink: Vec<LargeFile>,
-    collect_large: bool,
-    large_threshold: u64,
-    skip_protected_bundles: bool,
+    opts: MeasureOpts,
+    mut cache: ScanCache,
 ) -> TreeStats needs { std.sys.Fs } {
     let st: std.sys.Stat = try { std.sys.Fs.stat(root)? } catch {
         std.sys.IoError { .. } => return TreeStats { status: .Unavailable, errors: 1 },
@@ -122,7 +224,7 @@ priv fn measure_tree_inner(
             stats.bytes = st.len
         }
         stats.files = 1
-        if collect_large && (st.kind is .File) && st.len >= large_threshold {
+        if opts.collect_large && (st.kind is .File) && st.len >= opts.large_threshold {
             large_sink.push(LargeFile {
                 name: path_basename(root),
                 path: root.clone(),
@@ -130,6 +232,13 @@ priv fn measure_tree_inner(
             })
         }
         return stats
+    }
+
+    // Fast path: check mtime-validated ScanCache for the root directory itself!
+    if opts.use_cache && !opts.collect_large && max_depth == 0 {
+        if cache_lookup_dir(mut cache, root, st.modified.ns, opts.now_secs, opts.ttl_secs) is .Some(hit) {
+            return hit
+        }
     }
 
     let root_dir_mtime: i64 = st.modified.ns
@@ -159,9 +268,9 @@ priv fn measure_tree_inner(
         for e in listing.entries {
             let child: str = std.path.join(cur, e.name)
             if is_virtual_kernfs(child) { continue }
-            if is_ignored(child, ignore_list) { continue }
-            if !extra_excludes.is_empty() && is_ignored(child, extra_excludes) { continue }
-            if skip_protected_bundles && depth == 0 && bowie.safety.is_data_protected_bundle(e.name) { continue }
+            if opts.skip_cloud_mounts && is_slow_virtual_cloud_mount(child) { continue }
+            if compiled_ignore_matches(ci, child) { continue }
+            if opts.skip_protected_bundles && depth == 0 && bowie.safety.is_data_protected_bundle(e.name) { continue }
 
             let cst: std.sys.Stat = try { std.sys.Fs.stat(child)? } catch {
                 std.sys.IoError { .. } => {
@@ -171,8 +280,20 @@ priv fn measure_tree_inner(
                 },
             }
             if cst.kind is .Dir {
-                // Skip crossing into a different mounted device when scanning root `/`.
                 if root == "/" && root_dev != 0 && cst.dev != 0 && cst.dev != root_dev { continue }
+                // Subdirectory cache hit check (when not needing per-file LargeFile scan)
+                if opts.use_cache && !opts.collect_large && max_depth == 0 {
+                    if cache_lookup_dir(mut cache, child, cst.modified.ns, opts.now_secs, opts.ttl_secs) is .Some(sub_hit) {
+                        stats.bytes = std.u64.saturating_add(stats.bytes, sub_hit.bytes)
+                        stats.files = std.u64.saturating_add(stats.files, sub_hit.files)
+                        stats.dirs = std.u64.saturating_add(stats.dirs, sub_hit.dirs)
+                        if sub_hit.newest_mtime_ns > stats.newest_mtime_ns {
+                            stats.newest_mtime_ns = sub_hit.newest_mtime_ns
+                        }
+                        if !(sub_hit.status is .Complete) { stats.status = .Partial }
+                        continue
+                    }
+                }
                 stats.dirs = std.u64.saturating_add(stats.dirs, 1)
                 if max_depth == 0 || depth + 1 < max_depth {
                     stack_paths.push(child)
@@ -186,7 +307,7 @@ priv fn measure_tree_inner(
                 if count_unique_inode(cst, mut seen_inodes) {
                     stats.bytes = std.u64.saturating_add(stats.bytes, cst.len)
                 }
-                if collect_large && (cst.kind is .File) && cst.len >= large_threshold {
+                if opts.collect_large && (cst.kind is .File) && cst.len >= opts.large_threshold {
                     large_sink.push(LargeFile {
                         name: e.name.clone(),
                         path: child,
@@ -198,6 +319,9 @@ priv fn measure_tree_inner(
     }
     if stats.files == 0 {
         stats.newest_mtime_ns = root_dir_mtime
+    }
+    if opts.use_cache && max_depth == 0 && (stats.files >= 20 || stats.bytes >= 65536) {
+        cache_put_dir(mut cache, root, root_dir_mtime, stats, opts.now_secs)
     }
     stats
 }
@@ -212,17 +336,36 @@ priv fn count_unique_inode(st: std.sys.Stat, mut seen: Set<str>) -> bool {
     true
 }
 
-/// Analyzes `root` (resolving symlinked roots such as `/tmp` on macOS) and returns entries
-/// sorted largest-first alongside top large files.
-pub fn analyze_path(
+/// Analyzes `root` (resolving symlinked roots such as `/tmp` on macOS) without caching.
+priv fn analyze_path(
     root: str,
     ignore_list: [str],
     top_n: u64,
     large_threshold_bytes: u64,
 ) -> AnalyzeReport needs { std.sys.Fs } {
+    let dummy_cache: ScanCache = ScanCache { cache_dir: "", data: PersistedScanCache {} }
+    let dummy_reports: Map<str, AnalyzeReport> = Map.new()
+    analyze_path_cached(root, ignore_list, top_n, large_threshold_bytes, 0, false, mut dummy_reports, mut dummy_cache)
+}
+
+/// Intelligent cached disk analyzer:
+/// 1. O(1) instant hit from in-session `dir_reports` when drilling down or going up!
+/// 2. Mtime-validated persistent `ScanCache` lookup for every top-level AND 2nd-level folder!
+/// 3. Pre-populates 2nd-level child `AnalyzeReport`s into `dir_reports` during a parent scan
+///    so drilling into `~/Library`, `~/Projects`, `~/oss`, etc. is instantaneous!
+/// 4. Skips slow macOS FileProvider virtual cloud mounts (`Library/CloudStorage`, `Mobile Documents`)
+///    unless explicitly navigated into directly!
+pub fn analyze_path_cached(
+    root: str,
+    ignore_list: [str],
+    top_n: u64,
+    large_threshold_bytes: u64,
+    now_secs: u64,
+    use_cache: bool,
+    mut dir_reports: Map<str, AnalyzeReport>,
+    mut cache: ScanCache,
+) -> AnalyzeReport needs { std.sys.Fs } {
     let raw_norm: str = bowie.safety.normalize_lexical_path(root)
-    // Follow a symlinked root (like `/tmp` -> `/private/tmp` on macOS) so analyzing it lists
-    // its real contents instead of reporting one 11-byte symlink!
     let st0_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(raw_norm)?) } catch {
         std.sys.IoError { .. } => .None,
     }
@@ -232,6 +375,13 @@ pub fn analyze_path(
             bowie.safety.normalize_lexical_path(resolved)
         },
         _ => raw_norm,
+    }
+
+    // 1. Instant O(1) in-session memory hit!
+    if use_cache {
+        if dir_reports.get_view(norm) is .Some(cached_rep) {
+            return cached_rep.to_owned()
+        }
     }
 
     let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(norm)?) } catch {
@@ -286,6 +436,7 @@ pub fn analyze_path(
         }
     }
 
+    let ci: CompiledIgnore = compile_ignore(ignore_list, [])
     let seen_inodes: Set<str> = Set.new()
     let large_files: Vec<LargeFile> = []
     let entries: Vec<AnalyzeEntry> = []
@@ -295,21 +446,112 @@ pub fn analyze_path(
     let error_count: u64 = listing.invalid.len()
     let overall_status: ScanStatus = if error_count > 0 { .Partial } else { .Complete }
 
+    let mopts: MeasureOpts = MeasureOpts {
+        collect_large: !use_cache && large_threshold_bytes > 0,
+        large_threshold: large_threshold_bytes,
+        skip_protected_bundles: false,
+        skip_cloud_mounts: true,
+        use_cache,
+        now_secs,
+        ttl_secs: DIR_CACHE_TTL_ANALYZE_SECS,
+    }
+
     for child in listing.entries {
         let cpath: str = std.path.join(norm, child.name)
         if is_virtual_kernfs(cpath) { continue }
-        if is_ignored(cpath, ignore_list) { continue }
-        let ts: TreeStats = measure_tree_inner(
-            cpath,
-            ignore_list,
-            [],
-            0,
-            mut seen_inodes,
-            mut large_files,
-            true,
-            large_threshold_bytes,
-            false,
-        )
+        if compiled_ignore_matches(ci, cpath) { continue }
+        if is_slow_virtual_cloud_mount(cpath) {
+            entries.push(AnalyzeEntry {
+                name: child.name.clone(),
+                path: cpath,
+                size: 0,
+                files: 0,
+                is_dir: true,
+                scan_status: "cloud-skipped",
+            })
+            continue
+        }
+
+        let is_dir_child: bool = child.kind is .Dir
+        let ts: TreeStats = TreeStats {}
+
+        // If `child` is a directory and NOT already cached in `ScanCache`, scan its immediate
+        // grandchildren so BOTH `child` AND its sub-entries are memoized in one single pass!
+        let did_memo_sub: bool = false
+        if use_cache && is_dir_child {
+            let cst_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(cpath)?) } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if cst_opt is .Some(cst) && (cst.kind is .Dir) {
+                if cache_lookup_dir(mut cache, cpath, cst.modified.ns, now_secs, DIR_CACHE_TTL_ANALYZE_SECS) is .Some(hit) {
+                    ts = hit
+                    did_memo_sub = true
+                } else if (try std.sys.Fs.list_lossless(cpath)).ok() is .Some(sub_list) {
+                    // Build `cpath`'s own AnalyzeReport on the fly while measuring!
+                    let sub_entries: Vec<AnalyzeEntry> = []
+                    let sub_bytes: u64 = 0
+                    let sub_files: u64 = 0
+                    let sub_dirs: u64 = 1
+                    let sub_errs: u64 = sub_list.invalid.len()
+                    let sub_status: ScanStatus = if sub_errs > 0 { .Partial } else { .Complete }
+                    for g in sub_list.entries {
+                        let gpath: str = std.path.join(cpath, g.name)
+                        if is_virtual_kernfs(gpath) { continue }
+                        if compiled_ignore_matches(ci, gpath) { continue }
+                        if is_slow_virtual_cloud_mount(gpath) {
+                            sub_entries.push(AnalyzeEntry {
+                                name: g.name.clone(),
+                                path: gpath,
+                                size: 0,
+                                files: 0,
+                                is_dir: true,
+                                scan_status: "cloud-skipped",
+                            })
+                            continue
+                        }
+                        let gts: TreeStats = measure_tree_core(gpath, ci, 0, mut seen_inodes, mut large_files, mopts, mut cache)
+                        sub_bytes = std.u64.saturating_add(sub_bytes, gts.bytes)
+                        sub_files = std.u64.saturating_add(sub_files, gts.files)
+                        sub_dirs = std.u64.saturating_add(sub_dirs, gts.dirs)
+                        sub_errs = std.u64.saturating_add(sub_errs, gts.errors)
+                        if !(gts.status is .Complete) { sub_status = .Partial }
+                        sub_entries.push(AnalyzeEntry {
+                            name: g.name.clone(),
+                            path: gpath,
+                            size: gts.bytes,
+                            files: gts.files,
+                            is_dir: g.kind is .Dir,
+                            scan_status: gts.status.label(),
+                        })
+                    }
+                    sub_entries.sort_by { a, b => b.size.cmp(a.size) }
+                    ts = TreeStats {
+                        bytes: sub_bytes,
+                        files: sub_files,
+                        dirs: sub_dirs,
+                        newest_mtime_ns: cst.modified.ns,
+                        status: sub_status,
+                        errors: sub_errs,
+                    }
+                    cache_put_dir(mut cache, cpath, cst.modified.ns, ts, now_secs)
+                    let _ = dir_reports.insert(cpath.clone(), AnalyzeReport {
+                        path: cpath.clone(),
+                        scan_status: sub_status.label(),
+                        total_size: sub_bytes,
+                        total_files: sub_files,
+                        total_dirs: sub_dirs,
+                        error_count: sub_errs,
+                        entries: sub_entries,
+                        large_files: [],
+                    })
+                    did_memo_sub = true
+                }
+            }
+        }
+        if !did_memo_sub {
+            ts = measure_tree_core(cpath, ci, 0, mut seen_inodes, mut large_files, mopts, mut cache)
+        }
+
         total_size = std.u64.saturating_add(total_size, ts.bytes)
         total_files = std.u64.saturating_add(total_files, ts.files)
         total_dirs = std.u64.saturating_add(total_dirs, ts.dirs)
@@ -322,7 +564,7 @@ pub fn analyze_path(
             path: cpath,
             size: ts.bytes,
             files: ts.files,
-            is_dir: child.kind is .Dir,
+            is_dir: is_dir_child,
             scan_status: ts.status.label(),
         })
     }
@@ -341,8 +583,8 @@ pub fn analyze_path(
         trimmed_large.push(large_files[i].clone())
     }
 
-    AnalyzeReport {
-        path: norm,
+    let rep: AnalyzeReport = AnalyzeReport {
+        path: norm.clone(),
         scan_status: overall_status.label(),
         total_size,
         total_files,
@@ -351,6 +593,18 @@ pub fn analyze_path(
         entries: trimmed_entries,
         large_files: trimmed_large,
     }
+    if use_cache {
+        let _ = dir_reports.insert(norm.clone(), rep.clone())
+        cache_put_dir(mut cache, norm, st.modified.ns, TreeStats {
+            bytes: total_size,
+            files: total_files,
+            dirs: total_dirs,
+            newest_mtime_ns: st.modified.ns,
+            status: overall_status,
+            errors: error_count,
+        }, now_secs)
+    }
+    rep
 }
 
 /// Renders a visual disk usage report with numbered rows, bar charts, percentages, and `+` partial markers.
@@ -383,6 +637,8 @@ pub fn render_analyze_report(rep: AnalyzeReport, home: str, opts: RenderOpts) ->
         let bar: str = render_bar(pct, 24)
         let size_s: str = if e.scan_status == "unavailable" {
             "unknown"
+        } else if e.scan_status == "cloud-skipped" {
+            "cloud"
         } else if e.scan_status == "partial" {
             "${format_bytes(e.size, binary)}+"
         } else {

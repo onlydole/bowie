@@ -332,6 +332,34 @@ test "slim Mach-O universal binary header parser extracts exact x86_64 and arm64
     assert info.arm64_bytes == 524_288
 }
 
+test "ScanCache persists mtime-validated dir sizes, memoizes analyze subtrees, and invalidates on mutation" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/Users/alice/Projects/app/node_modules")?
+        std.sys.write_text("/Users/alice/Projects/app/node_modules/a.js", "0123456789")?
+        std.sys.Fs.make_dir_all("/Users/alice/.cache/bowie")?
+
+        let cache: ScanCache = load_scan_cache("/Users/alice/.cache/bowie")
+        let dir_reports: Map<str, AnalyzeReport> = Map.new()
+        let rep1: AnalyzeReport = analyze_path_cached("/Users/alice", [], 30, 0, 1000, true, mut dir_reports, mut cache)
+        assert rep1.total_size == 10
+        // Child report for /Users/alice/Projects MUST already be memoized in dir_reports!
+        assert dir_reports.contains_str("/Users/alice/Projects")
+        save_scan_cache(mut cache)
+
+        // Reloading from disk hits the cached dir entry without re-walking!
+        let cache2: ScanCache = load_scan_cache("/Users/alice/.cache/bowie")
+        let st: std.sys.Stat = std.sys.Fs.stat("/Users/alice/Projects")?
+        let hit: Option<TreeStats> = cache_lookup_dir(mut cache2, "/Users/alice/Projects", st.modified.ns, 1005, DIR_CACHE_TTL_ANALYZE_SECS)
+        assert hit is .Some(_)
+        assert cache2.hits == 1
+
+        // Invalidating a nested path clears target, descendants, AND ancestors!
+        cache_invalidate_path(mut cache2, "/Users/alice/Projects/app/node_modules")
+        let after_inv: Option<TreeStats> = cache_lookup_dir(mut cache2, "/Users/alice/Projects", st.modified.ns, 1005, DIR_CACHE_TTL_ANALYZE_SECS)
+        assert after_inv is .None
+    }
+}
+
 test "uninstall engine rejects dot bundle ID, aborts on failed bundle removal, and trashes safe apps" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess } {
         let home: str = "/Users/alice"

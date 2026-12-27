@@ -191,15 +191,32 @@ priv fn descendant_spec_paths(parent_path: str, all_paths: [str]) -> Vec<str> {
     out
 }
 
-/// Scans all enabled cleanup targets under `home` without modifying any files.
-/// Refuses symlinked containers at scan time and excludes explicitly owned child targets
-/// from parent containers.
-pub fn scan_clean(
+/// Scans all enabled cleanup targets under `home` without caching (test helper).
+priv fn scan_clean(
     home: str,
     filter: CleanCategory,
     ignore_list: [str],
     include_all_os: bool,
 ) -> CleanPlan needs { std.sys.Fs } {
+    let dummy_cache: ScanCache = ScanCache { cache_dir: "", data: PersistedScanCache {} }
+    scan_clean_cached(home, filter, ignore_list, include_all_os, .Disabled, mut dummy_cache)
+}
+
+/// Cache-accelerated scan of all enabled cleanup targets under `home`.
+/// Reuses mtime-validated subtree sizes from `ScanCache` (15-min TTL) so repeat opens are instant,
+/// while still refusing symlinked containers and excluding owned child targets & bowie's own cache.
+pub fn scan_clean_cached(
+    home: str,
+    filter: CleanCategory,
+    ignore_list: [str],
+    include_all_os: bool,
+    policy: CachePolicy,
+    mut cache: ScanCache,
+) -> CleanPlan needs { std.sys.Fs } {
+    let (use_cache, now_secs): (bool, u64) = match policy {
+        .Enabled { now_secs: ns } => (true, ns),
+        .Disabled => (false, 0),
+    }
     let specs: Vec<CleanTargetSpec> = clean_target_specs()
     let is_mac: bool = std.os.target() is .MacOs
 
@@ -218,11 +235,13 @@ pub fn scan_clean(
         all_target_paths.push(tp)
         if tp_diff { all_target_paths.push(tp_canon) }
     }
-    // Always protect JetBrains, CloudKit, Google parent dir, and Poetry virtualenvs from parent sweeps.
-    let static_ex: [str; 4] = [
+    // Always protect JetBrains, CloudKit, Google parent dir, Poetry virtualenvs, and bowie's own scan cache!
+    let static_ex: [str; 6] = [
         "Library/Caches/JetBrains",
         "Library/Caches/CloudKit",
         "Library/Caches/Google",
+        "Library/Caches/bowie",
+        ".cache/bowie",
         ".cache/pypoetry/virtualenvs",
     ]
     for i in 0..static_ex.len() {
@@ -266,7 +285,18 @@ pub fn scan_clean(
             []
         }
         let skip_bundles: bool = spec.rel_path == "Library/Caches"
-        let stats: TreeStats = measure_tree_filtered(full_path, eff_ignore.view_of(), extra_ex.view_of(), skip_bundles)
+        let stats: TreeStats = measure_tree_cached(
+            full_path,
+            eff_ignore.view_of(),
+            extra_ex.view_of(),
+            MeasureOpts {
+                skip_protected_bundles: skip_bundles,
+                use_cache,
+                now_secs,
+                ttl_secs: DIR_CACHE_TTL_CLEAN_SECS,
+            },
+            mut cache,
+        )
         if stats.bytes == 0 && stats.files == 0 { continue }
 
         let sel: bool = if (filter is .Trash) && (spec.category is .Trash) { true } else { spec.default_selected }
@@ -409,10 +439,12 @@ pub fn execute_clean(
         all_plan_paths.push(cp)
         if cp_canon != c.path { all_plan_paths.push(cp_canon) }
     }
-    let static_ex: [str; 3] = [
+    let static_ex: [str; 5] = [
         "Library/Caches/JetBrains",
         "Library/Caches/CloudKit",
         "Library/Caches/Google",
+        "Library/Caches/bowie",
+        ".cache/bowie",
     ]
     for i in 0..static_ex.len() {
         let sp: str = bowie.safety.normalize_lexical_path(std.path.join(home, static_ex[i]))
