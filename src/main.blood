@@ -488,7 +488,7 @@ priv fn dispatch_cli_inner(
                                 ProgressSpec {
                                     title: "bowie clean · scanning caches",
                                     badge_kind: "readonly",
-                                    badge_text: "READ-ONLY · PREVIEW SCAN",
+                                    badge_text: "SCANNING CACHES · READ-ONLY",
                                     counter_label: "Reclaimable",
                                     footer: "Esc / q cancel scan · nothing deleted until you confirm",
                                     total: 0,
@@ -579,11 +579,12 @@ priv fn dispatch_cli_inner(
                         sel.push(c.selected)
                     }
                     let act: ChecklistAction = tui_checklist(ChecklistSpec {
-                        title: "bowie clean · select caches to clear",
-                        subtitle: "${timing} · Toggle with Space, Enter to confirm, r to rescan disk.",
-                        badge_text: "PREVIEW · NOTHING DELETED YET",
-                        confirm_title: "Confirm Cache Cleanup",
-                        destination_note: "Rebuildable caches will be cleared safely (protected apps & ignored paths are untouched).",
+                        title: "bowie › Clean",
+                        subtitle: "${timing} · Toggle items with Space, press / to filter, Enter to review.",
+                        badge_text: "Review · nothing deleted yet",
+                        confirm_title: "Clear selected caches",
+                        destination_note: "Rebuildable caches will be cleared safely (protected apps & ignored paths stay untouched).",
+                        confirm_verb: "Clear",
                         allow_select_all: true,
                     }, items.view_of(), mut sel, ropts)?
                     if act is .Rescan {
@@ -806,11 +807,12 @@ priv fn dispatch_cli_inner(
                         sel.push(c.selected)
                     }
                     let act: ChecklistAction = tui_checklist(ChecklistSpec {
-                        title: "bowie purge · stale build artifacts",
+                        title: "bowie › Purge",
                         subtitle: "${timing} · Older than ${min_days}d preselected (${plan.guarded.len()} guarded protected).",
-                        badge_text: "PREVIEW · NOTHING DELETED YET",
-                        confirm_title: "Confirm Artifact Purge",
+                        badge_text: "Review · nothing deleted yet",
+                        confirm_title: "Purge selected build folders",
                         destination_note: "Selected build folders will be removed (re-checked for git-tracked files & keypairs first).",
+                        confirm_verb: "Purge",
                         allow_select_all: true,
                     }, items.view_of(), mut sel, ropts)?
                     if act is .Rescan {
@@ -929,7 +931,7 @@ priv fn dispatch_cli_inner(
             }
             if in_tui && !no_interactive {
                 let logger: OpLogger = OpLogger.start(log_dir, "analyze", OpLogMode { dry_run: false, enabled: oplog_on }, pid)
-                run_interactive_analyze(target, home, trash_dir, ignore_list.view_of(), top_n, ropts, mut logger, mut sess)?
+                run_interactive_analyze(target, home, trash_dir, ignore_list.view_of(), top_n, path is .None, ropts, mut logger, mut sess)?
                 return 0u8
             }
             let rep: AnalyzeReport = analyze_path_cached(target, ignore_list.view_of(), top_n, 10_000_000, AnalyzeOpts { now_secs, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk)
@@ -1002,11 +1004,12 @@ priv fn dispatch_cli_inner(
                     "Selected installers will be moved safely to Trash (recoverable via Finder Put Back)."
                 }
                 let act: ChecklistAction = tui_checklist(ChecklistSpec {
-                    title: "bowie installer · leftover packages",
-                    subtitle: "Review installers (.iso/.zip start unchecked by default). Space to toggle, Enter to confirm.",
-                    badge_text: if permanent { "PERMANENT" } else { "MOVES TO TRASH" },
-                    confirm_title: if permanent { "Confirm Permanent Deletion" } else { "Confirm Move to Trash" },
+                    title: "bowie › Installers",
+                    subtitle: ".iso and archive files start unchecked. Space to toggle, / to filter, Enter to review.",
+                    badge_text: if permanent { "Permanent delete" } else { "Moves to Trash" },
+                    confirm_title: if permanent { "Remove selected installers" } else { "Move installers to Trash" },
                     destination_note: dest_note,
+                    confirm_verb: if permanent { "Remove" } else { "Move to Trash" },
                     allow_select_all: true,
                 }, items.view_of(), mut sel, ropts)?
                 for i in 0..plan.candidates.len() { plan.candidates[i].selected = sel[i] }
@@ -1119,11 +1122,12 @@ priv fn dispatch_cli_inner(
                 ]
                 let sel: Vec<bool> = [true, true]
                 let act: ChecklistAction = tui_checklist(ChecklistSpec {
-                    title: "bowie optimize · refresh OS caches",
-                    subtitle: "Bounded safe refreshes only (never generates memory pressure or thins Time Machine snapshots).",
-                    badge_text: "CONFIRM BEFORE RUNNING",
-                    confirm_title: "Confirm Cache Refresh",
-                    destination_note: "Runs only the checked OS cache refresh commands (no user files are deleted).",
+                    title: "bowie › Optimize",
+                    subtitle: "Safe OS cache refreshes only (never touches user files or Time Machine snapshots).",
+                    badge_text: "Safe OS refresh",
+                    confirm_title: "Run selected refreshes",
+                    destination_note: "Runs only the checked OS cache refresh commands.",
+                    confirm_verb: "Run",
                     allow_select_all: true,
                 }, items.view_of(), mut sel, ropts)?
                 if !(act is .Proceed) { return 0u8 }
@@ -1251,7 +1255,7 @@ priv fn dispatch_cli_inner(
                         else { extra += 1 }
                     }
                     let ok: bool = tui_confirm_modal(ConfirmModalSpec {
-                        title: "Confirm Uninstall: ${plan.app.name}",
+                        title: "Uninstall ${plan.app.name}",
                         headline: "${plan.app_files.len()} path(s) · ${format_bytes(plan.total_size, binary)}",
                         destination: if permanent {
                             "Permanently removes bundle and listed caches (--permanent)."
@@ -1260,6 +1264,8 @@ priv fn dispatch_cli_inner(
                         },
                         preview_lines: previews,
                         extra_count: extra,
+                        confirm_label: if permanent { "Remove ${plan.app.name}" } else { "Move ${plan.app.name} to Trash" },
+                        cancel_label: "Keep app",
                     }, color)?
                     if !ok { continue }
 
@@ -1600,9 +1606,11 @@ priv fn run_interactive_menu(global: GlobalFlags) -> u8 needs { std.sys.Fs, std.
     defer save_scan_cache(mut sess.disk)
 
     let cursor: u64 = 0
+    let show_more: bool = false
     let home_ropts: RenderOpts = RenderOpts { binary: global.binary, color }
     loop {
-        let Some(cmd_name) = tui_home_menu(VERSION_TRIPLE, home_ropts, sess, mut cursor)? else {
+        let free_disk: Option<u64> = quick_free_disk_bytes()
+        let Some(cmd_name) = tui_home_menu(VERSION_TRIPLE, home_ropts, sess, free_disk, mut cursor, mut show_more)? else {
             return 0u8
         }
         let args: Vec<str> = []

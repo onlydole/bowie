@@ -629,6 +629,25 @@ priv fn count_linux_cpus() -> u64 needs { std.sys.Fs } {
     if count == 0 { 1 } else { count }
 }
 
+/// Fast (~5 ms) read-only free disk space probe for the Home & Analyze overview headers.
+pub fn quick_free_disk_bytes() -> Option<u64> needs { std.sys.Process } {
+    let df_out_opt: Option<str> = if std.os.target() is .MacOs {
+        match run_probe("/bin/df", ["-Pk", "/System/Volumes/Data"]) {
+            .Some(v) => .Some(v),
+            .None => run_probe("/bin/df", ["-Pk", "/"]),
+        }
+    } else {
+        run_probe("df", ["-Pk", "/"])
+    }
+    match df_out_opt {
+        .Some(df_out) => match parse_df_root(df_out) {
+            .Some(d) => .Some(d.free),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
 /// Collects a live `SystemStatus` snapshot for the current host (native Linux & macOS collectors).
 pub fn collect_system_status() -> SystemStatus needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let host: str = sanitize_terminal_text((try std.sys.Env.hostname()).ok() ?? "localhost")

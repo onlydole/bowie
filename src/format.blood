@@ -33,17 +33,18 @@ pub fn ansi(color: bool, code: str, text: str) -> str {
 
 pub fn bold(color: bool, text: str) -> str { ansi(color, "1", text) }
 pub fn dim(color: bool, text: str) -> str { ansi(color, "2", text) }
+pub fn gray(color: bool, text: str) -> str { ansi(color, "90", text) }
 pub fn green(color: bool, text: str) -> str { ansi(color, "32", text) }
 pub fn yellow(color: bool, text: str) -> str { ansi(color, "33", text) }
 pub fn red(color: bool, text: str) -> str { ansi(color, "31", text) }
 pub fn crimson(color: bool, text: str) -> str { ansi(color, "1;31", text) }
 pub fn cyan(color: bool, text: str) -> str { ansi(color, "36", text) }
 pub fn magenta(color: bool, text: str) -> str { ansi(color, "35", text) }
-pub fn bg_active(color: bool, text: str) -> str { ansi(color, "48;5;52;1;97", text) }
-pub fn pill_readonly(color: bool, text: str) -> str { ansi(color, "1;36", "[${text}]") }
-pub fn pill_preview(color: bool, text: str) -> str { ansi(color, "1;33", "[${text}]") }
-pub fn pill_done(color: bool, text: str) -> str { ansi(color, "1;32", "[${text}]") }
-pub fn pill_danger(color: bool, text: str) -> str { ansi(color, "1;31", "[${text}]") }
+pub fn bg_active(color: bool, text: str) -> str { ansi(color, "48;5;237;1;97", text) }
+pub fn pill_readonly(color: bool, text: str) -> str { ansi(color, "36", "● ${text}") }
+pub fn pill_preview(color: bool, text: str) -> str { ansi(color, "33", "● ${text}") }
+pub fn pill_done(color: bool, text: str) -> str { ansi(color, "1;32", "✓ ${text}") }
+pub fn pill_danger(color: bool, text: str) -> str { ansi(color, "1;31", "! ${text}") }
 
 /// Counts visible Unicode scalar characters, skipping ANSI SGR (`ESC [ ... m`) escape sequences.
 pub fn visible_len(text: str) -> u64 {
@@ -109,7 +110,7 @@ pub fn render_bar_colored(pct: f64, width: u64, color: bool) -> str {
     green(color, bar)
 }
 
-/// Renders the top border of a rounded Blood Crimson terminal card (`╭─ title ───╮`).
+/// Renders the top border of a calm muted-border rounded card (`╭─ title ───╮`).
 pub fn card_top(title: str, width: u64, color: bool) -> str {
     let inner: u64 = if width > 4 { width - 2 } else { 4 }
     let max_title: u64 = if inner > 4 { inner - 4 } else { 1 }
@@ -118,13 +119,13 @@ pub fn card_top(title: str, width: u64, color: bool) -> str {
     let fill_n: u64 = if inner > title_vis + 3 { inner - title_vis - 3 } else { 1 }
     let dashes: str = ""
     for _ in 0..fill_n { dashes.push("─") }
-    let out: str = red(color, "╭─ ")
-    out.push(crimson(color, t))
-    out.push(red(color, " ${dashes}╮\n"))
+    let out: str = gray(color, "╭─ ")
+    out.push(bold(color, t))
+    out.push(gray(color, " ${dashes}╮\n"))
     out
 }
 
-/// Renders one padded body line inside a rounded Blood Crimson card (`│  content   │`).
+/// Renders one padded body line inside a calm rounded card (`│  content   │`).
 /// Always truncates with `…` if `content` exceeds the interior width so borders NEVER break!
 pub fn card_line(content: str, width: u64, color: bool) -> str {
     let inner: u64 = if width > 6 { width - 2 } else { 4 }
@@ -134,28 +135,28 @@ pub fn card_line(content: str, width: u64, color: bool) -> str {
     let pad_n: u64 = if inner > vis + 2 { inner - vis - 2 } else { 1 }
     let pad: str = ""
     for _ in 0..pad_n { pad.push(" ") }
-    let out: str = red(color, "│")
+    let out: str = gray(color, "│")
     out.push("  ")
     out.push(fitted)
     out.push(pad)
-    out.push(red(color, "│\n"))
+    out.push(gray(color, "│\n"))
     out
 }
 
-/// Renders a horizontal divider inside a rounded Blood Crimson card (`├───────────┤`).
+/// Renders a subtle horizontal divider inside a rounded card (`├───────────┤`).
 pub fn card_divider(width: u64, color: bool) -> str {
     let inner: u64 = if width > 4 { width - 2 } else { 4 }
     let dashes: str = ""
     for _ in 0..inner { dashes.push("─") }
-    "${red(color, "├${dashes}┤")}\n"
+    "${gray(color, "├${dashes}┤")}\n"
 }
 
-/// Renders the bottom border of a rounded Blood Crimson card (`╰───────────╯`).
+/// Renders the bottom border of a rounded card (`╰───────────╯`).
 pub fn card_bottom(width: u64, color: bool) -> str {
     let inner: u64 = if width > 4 { width - 2 } else { 4 }
     let dashes: str = ""
     for _ in 0..inner { dashes.push("─") }
-    "${red(color, "╰${dashes}╯")}\n"
+    "${gray(color, "╰${dashes}╯")}\n"
 }
 
 /// Strips full ANSI CSI (`ESC [ ... final`), OSC (`ESC ] ... BEL/ST`), C0/DEL control bytes,
