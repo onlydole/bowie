@@ -117,30 +117,58 @@ pub fn inspect_binary_fat_header(path: str) -> FatSliceInfo needs { std.sys.Fs }
 
 /// Scans `/Applications` and `~/Applications` for universal (arm64 + x86_64) apps
 /// eligible for Apple Silicon slice thinning, reporting exact reclaimable Intel slice bytes.
-pub fn scan_slim(home: str) -> SlimReport needs { std.sys.Fs, std.sys.Process } {
+pub fn scan_slim(home: str) -> SlimReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
     let dummy_cache: ScanCache = ScanCache { cache_dir: "", data: PersistedScanCache {} }
     scan_slim_cached(home, 0, false, mut dummy_cache)
 }
 
-/// Cache-accelerated read-only Mach-O universal binary inspection validated against executable mtime & size.
+/// Cache-accelerated read-only Mach-O universal binary inspection (silent wrapper for CLI/tests).
 pub fn scan_slim_cached(
     home: str,
     now_secs: u64,
     use_cache: bool,
     mut cache: ScanCache,
-) -> SlimReport needs { std.sys.Fs, std.sys.Process } {
+) -> SlimReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
+    let prog: LiveProgress = LiveProgress.silent()
+    scan_slim_live(home, now_secs, use_cache, mut cache, mut prog)
+}
+
+/// Live-streaming Mach-O universal binary inspection with real-time HUD & `Esc` cancel.
+pub fn scan_slim_live(
+    home: str,
+    now_secs: u64,
+    use_cache: bool,
+    mut cache: ScanCache,
+    mut prog: LiveProgress,
+) -> SlimReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
     let app_pol: CachePolicy = if use_cache { .Enabled { now_secs } } else { .Disabled }
+    prog.tick_active("Listing applications in /Applications...")
     let apps: Vec<InstalledApp> = discover_installed_apps_cached(home, [], false, app_pol, mut cache)
+    prog.set_total(apps.len())
     let candidates: Vec<SlimCandidate> = []
     let total: u64 = 0
     for app in apps {
-        if app.protected || !app.official_uninstaller.is_empty() { continue }
+        if prog.cancelled { break }
+        prog.tick_active("Inspecting ${app.name}...")
+        if prog.cancelled { break }
+        if app.protected || !app.official_uninstaller.is_empty() {
+            prog.record(1, 0, 0, false, "")
+            continue
+        }
         let mas_receipt: str = std.path.join(app.path, "Contents/_MASReceipt/receipt")
-        if (try std.sys.Fs.exists(mas_receipt)).ok() ?? false { continue }
+        if (try std.sys.Fs.exists(mas_receipt)).ok() ?? false {
+            prog.record(1, 0, 0, false, "")
+            continue
+        }
         let macos_dir: str = std.path.join(app.path, "Contents/MacOS")
         let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(macos_dir)? } catch {
-            std.sys.IoError { .. } => continue,
+            std.sys.IoError { .. } => {
+                prog.record(1, 0, 0, false, "")
+                continue
+            },
         }
+        let app_hit_cache: bool = false
+        let app_x86: u64 = 0
         for e in entries {
             if !(e.kind is .File) { continue }
             let bin_path: str = std.path.join(macos_dir, e.name)
@@ -153,8 +181,10 @@ pub fn scan_slim_cached(
             }
             if use_cache && bmtime != 0 {
                 if cache_lookup_slim(mut cache, app.path, bin_path, bmtime, blen, now_secs) is .Some(ce) {
+                    app_hit_cache = true
                     if ce.is_universal && ce.x86_64_bytes > 0 {
                         total = std.u64.saturating_add(total, ce.x86_64_bytes)
+                        app_x86 = std.u64.saturating_add(app_x86, ce.x86_64_bytes)
                         candidates.push(SlimCandidate {
                             app_name: ce.app_name,
                             bundle_id: ce.bundle_id,
@@ -183,6 +213,7 @@ pub fn scan_slim_cached(
             }
             if info.is_universal && info.x86_64_bytes > 0 {
                 total = std.u64.saturating_add(total, info.x86_64_bytes)
+                app_x86 = std.u64.saturating_add(app_x86, info.x86_64_bytes)
                 candidates.push(SlimCandidate {
                     app_name: app.name.clone(),
                     bundle_id: app.bundle_id.clone(),
@@ -193,6 +224,12 @@ pub fn scan_slim_cached(
                 })
             }
         }
+        let feed: str = if app_x86 > 0 {
+            "✓ ${app.name} · ${format_bytes(app_x86, prog.binary)} Intel slice"
+        } else {
+            ""
+        }
+        prog.record(1, app_x86, if app_x86 > 0 { 1 } else { 0 }, app_hit_cache, feed)
     }
     candidates.sort_by { a, b => b.x86_64_bytes.cmp(a.x86_64_bytes) }
     SlimReport {

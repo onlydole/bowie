@@ -197,22 +197,34 @@ priv fn scan_clean(
     filter: CleanCategory,
     ignore_list: [str],
     include_all_os: bool,
-) -> CleanPlan needs { std.sys.Fs } {
+) -> CleanPlan needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
     let dummy_cache: ScanCache = ScanCache { cache_dir: "", data: PersistedScanCache {} }
     scan_clean_cached(home, filter, ignore_list, include_all_os, .Disabled, mut dummy_cache)
 }
 
-/// Cache-accelerated scan of all enabled cleanup targets under `home`.
-/// Reuses mtime-validated subtree sizes from `ScanCache` (15-min TTL) so repeat opens are instant,
-/// while still refusing symlinked containers and excluding owned child targets & bowie's own cache.
-pub fn scan_clean_cached(
+/// Cache-accelerated clean scanner (silent wrapper for tests).
+priv fn scan_clean_cached(
     home: str,
     filter: CleanCategory,
     ignore_list: [str],
     include_all_os: bool,
     policy: CachePolicy,
     mut cache: ScanCache,
-) -> CleanPlan needs { std.sys.Fs } {
+) -> CleanPlan needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
+    let prog: LiveProgress = LiveProgress.silent()
+    scan_clean_live(home, filter, ignore_list, include_all_os, policy, mut cache, mut prog)
+}
+
+/// Live-streaming cache-accelerated clean scanner with real-time HUD updates and `Esc` cancel!
+pub fn scan_clean_live(
+    home: str,
+    filter: CleanCategory,
+    ignore_list: [str],
+    include_all_os: bool,
+    policy: CachePolicy,
+    mut cache: ScanCache,
+    mut prog: LiveProgress,
+) -> CleanPlan needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
     let (use_cache, now_secs): (bool, u64) = match policy {
         .Enabled { now_secs: ns } => (true, ns),
         .Disabled => (false, 0),
@@ -257,25 +269,44 @@ pub fn scan_clean_cached(
     let total_size: u64 = 0
     let total_items: u64 = 0
 
+    let total_specs: u64 = 0
     for spec in specs {
         if !category_matches(filter, spec.category) { continue }
         if !include_all_os {
             if spec.macos_only && !is_mac { continue }
             if spec.linux_only && is_mac { continue }
         }
+        total_specs += 1
+    }
+    prog.set_total(total_specs)
+
+    for spec in specs {
+        if prog.cancelled { break }
+        if !category_matches(filter, spec.category) { continue }
+        if !include_all_os {
+            if spec.macos_only && !is_mac { continue }
+            if spec.linux_only && is_mac { continue }
+        }
+        prog.tick_active("Checking ${spec.label}...")
+        if prog.cancelled { break }
         let full_path: str = bowie.safety.normalize_lexical_path(std.path.join(home, spec.rel_path))
         let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(full_path)?) } catch {
             std.sys.IoError { .. } => .None,
         }
-        let Some(st) = st_opt else { continue }
+        let Some(st) = st_opt else {
+            prog.record(1, 0, 0, false, "")
+            continue
+        }
 
         // Never list or clean through a symlinked container!
         if spec.contents_only && (st.kind is .Symlink) {
             skipped_whitelisted.push(full_path)
+            prog.record(1, 0, 0, false, "· ${spec.label} (skipped symlink)")
             continue
         }
         if is_ignored(full_path, eff_ignore.view_of()) {
             skipped_whitelisted.push(full_path)
+            prog.record(1, 0, 0, false, "· ${spec.label} (ignored)")
             continue
         }
 
@@ -285,6 +316,7 @@ pub fn scan_clean_cached(
             []
         }
         let skip_bundles: bool = spec.rel_path == "Library/Caches"
+        let hits_before: u64 = cache.hits
         let stats: TreeStats = measure_tree_cached(
             full_path,
             eff_ignore.view_of(),
@@ -297,11 +329,17 @@ pub fn scan_clean_cached(
             },
             mut cache,
         )
-        if stats.bytes == 0 && stats.files == 0 { continue }
+        let was_cached: bool = cache.hits > hits_before
+        if stats.bytes == 0 && stats.files == 0 {
+            prog.record(1, 0, 0, was_cached, "")
+            continue
+        }
 
         let sel: bool = if (filter is .Trash) && (spec.category is .Trash) { true } else { spec.default_selected }
         total_size = std.u64.saturating_add(total_size, stats.bytes)
         total_items = std.u64.saturating_add(total_items, stats.files)
+        let tag_src: str = if was_cached { "cached" } else { "scanned" }
+        prog.record(1, stats.bytes, 1, was_cached, "✓ ${spec.label} · ${format_bytes(stats.bytes, prog.binary)} (${tag_src})")
         candidates.push(CleanCandidate {
             category: spec.category.label(),
             label: spec.label.clone(),
@@ -410,17 +448,29 @@ priv fn clean_directory_contents(
     (freed, removed, skipped, failed)
 }
 
-/// Executes a reviewed `CleanPlan`, deleting only selected items via `bowie.safety`.
-/// Parent containers always exclude child targets (both selected and deselected) so
-/// deselecting a child guarantees it is never touched.
-pub fn execute_clean(
+/// Executes a reviewed `CleanPlan` (silent wrapper for tests).
+priv fn execute_clean(
     plan: CleanPlan,
     home: str,
     ignore_list: [str],
     dry_run: bool,
     trash_dir: str,
     mut logger: OpLogger,
-) -> CleanReport needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+) -> CleanReport needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Poll } {
+    let prog: LiveProgress = LiveProgress.silent()
+    execute_clean_live(plan, home, ignore_list, dry_run, trash_dir, mut logger, mut prog)
+}
+
+/// Live-streaming clean executor showing real-time per-target progress and freed bytes!
+pub fn execute_clean_live(
+    plan: CleanPlan,
+    home: str,
+    ignore_list: [str],
+    dry_run: bool,
+    trash_dir: str,
+    mut logger: OpLogger,
+    mut prog: LiveProgress,
+) -> CleanReport needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Poll } {
     let mode: bowie.safety.DeleteMode = if dry_run { .DryRun } else { .Permanent }
     let stamp_secs: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
     let results: Vec<CleanExecItem> = []
@@ -454,6 +504,12 @@ pub fn execute_clean(
         if sp_diff { all_plan_paths.push(sp_canon) }
     }
 
+    let sel_total: u64 = 0
+    for item in plan.candidates {
+        if item.selected { sel_total += 1 }
+    }
+    prog.set_total(sel_total)
+
     for item in plan.candidates {
         if !item.selected {
             skipped_count += 1
@@ -467,6 +523,7 @@ pub fn execute_clean(
             })
             continue
         }
+        prog.tick_active("Clearing ${item.label} (${format_bytes(item.size, prog.binary)})...")
 
         if item.delete_contents_only {
             let container: bowie.safety.ValidatedContainer = try {
@@ -509,6 +566,7 @@ pub fn execute_clean(
             if rem > 0 {
                 removed_count = std.u64.saturating_add(removed_count, rem)
                 let note: str = if fail_n > 0 { "${fail_n} child(ren) failed" } else { "" }
+                prog.record(1, freed, 1, false, "✓ ${item.label} · ${format_bytes(freed, prog.binary)} cleared")
                 results.push(CleanExecItem {
                     category: item.category.clone(),
                     label: item.label.clone(),
@@ -518,6 +576,7 @@ pub fn execute_clean(
                     reason: note,
                 })
             } else if fail_n > 0 {
+                prog.record(1, 0, 0, false, "✗ ${item.label} · permission or I/O error")
                 results.push(CleanExecItem {
                     category: item.category.clone(),
                     label: item.label.clone(),
@@ -528,6 +587,7 @@ pub fn execute_clean(
                 })
             } else {
                 skipped_count += 1
+                prog.record(1, 0, 0, false, "· ${item.label} · nothing removable")
                 results.push(CleanExecItem {
                     category: item.category.clone(),
                     label: item.label.clone(),
@@ -585,6 +645,7 @@ pub fn execute_clean(
                     logger.record(o.action, o.path, o.bytes_freed, o.dest, "clean")
                     removed_count += 1
                     total_bytes_freed = std.u64.saturating_add(total_bytes_freed, o.bytes_freed)
+                    prog.record(1, o.bytes_freed, 1, false, "✓ ${item.label} · ${format_bytes(o.bytes_freed, prog.binary)} ${o.action}")
                     results.push(CleanExecItem {
                         category: item.category.clone(),
                         label: item.label.clone(),

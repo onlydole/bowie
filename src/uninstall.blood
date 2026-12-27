@@ -111,20 +111,32 @@ pub fn discover_installed_apps(
     home: str,
     ignore_list: [str],
     measure_sizes: bool,
-) -> Vec<InstalledApp> needs { std.sys.Fs, std.sys.Process } {
+) -> Vec<InstalledApp> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
     let dummy_cache: ScanCache = ScanCache { cache_dir: "", data: PersistedScanCache {} }
     discover_installed_apps_cached(home, ignore_list, measure_sizes, .Disabled, mut dummy_cache)
 }
 
-/// Cache-accelerated macOS application discovery validated against both `.app` bundle mtime
-/// and `Contents/Info.plist` mtime — drops repeat discovery from ~5 seconds to < 20 ms!
+/// Cache-accelerated macOS application discovery (silent wrapper for CLI/tests).
 pub fn discover_installed_apps_cached(
     home: str,
     ignore_list: [str],
     measure_sizes: bool,
     policy: CachePolicy,
     mut cache: ScanCache,
-) -> Vec<InstalledApp> needs { std.sys.Fs, std.sys.Process } {
+) -> Vec<InstalledApp> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
+    let prog: LiveProgress = LiveProgress.silent()
+    discover_installed_apps_live(home, ignore_list, measure_sizes, policy, mut cache, mut prog)
+}
+
+/// Live-streaming macOS application discovery with real-time progress bar & `Esc` cancel!
+pub fn discover_installed_apps_live(
+    home: str,
+    ignore_list: [str],
+    measure_sizes: bool,
+    policy: CachePolicy,
+    mut cache: ScanCache,
+    mut prog: LiveProgress,
+) -> Vec<InstalledApp> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
     let (use_cache, now_secs): (bool, u64) = match policy {
         .Enabled { now_secs: ns } => (true, ns),
         .Disabled => (false, 0),
@@ -133,13 +145,26 @@ pub fn discover_installed_apps_cached(
         ("Applications", "/Applications"),
         ("User Applications", std.path.join(home, "Applications")),
     ]
+    let total_bundles: u64 = 0
+    for (_, dir) in search_dirs {
+        let ents: Vec<std.sys.DirEntry> = (try std.sys.Fs.list(dir)).ok() ?? []
+        for e in ents {
+            if e.name.ends_with(".app") { total_bundles += 1 }
+        }
+    }
+    prog.set_total(total_bundles)
+
     let apps: Vec<InstalledApp> = []
     for (src, dir) in search_dirs {
+        if prog.cancelled { break }
         let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
             std.sys.IoError { .. } => continue,
         }
         for e in entries {
+            if prog.cancelled { break }
             if !e.name.ends_with(".app") { continue }
+            prog.tick_active("Inspecting ${e.name}...")
+            if prog.cancelled { break }
             let app_path: str = std.path.join(dir, e.name)
             let plist_path: str = std.path.join(app_path, "Contents/Info.plist")
             let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(app_path)?) } catch {
@@ -206,6 +231,8 @@ pub fn discover_installed_apps_cached(
             let prot: bool = !bowie.safety.is_valid_bundle_id(bundle_id)
                 || bowie.safety.is_protected_from_uninstall(bundle_id)
             let official: str = bowie.safety.official_uninstaller_vendor(bundle_id, clean_name) ?? ""
+            let tag_src: str = if cache_hit { "cached" } else { "scanned" }
+            prog.record(1, sz, 1, cache_hit, "✓ ${clean_name} · ${format_bytes(sz, prog.binary)} (${tag_src})")
             apps.push(InstalledApp {
                 name: clean_name,
                 bundle_id,
@@ -327,16 +354,27 @@ pub fn plan_uninstall(
     }
 }
 
-/// Executes an `UninstallPlan` via `bowie.safety`.
-/// CRITICAL: stops IMMEDIATELY if the `.app` bundle (index 0) is refused or fails so user
-/// caches/preferences/containers are NEVER removed while the app itself remains installed!
+/// Executes an `UninstallPlan` (silent wrapper for CLI/tests).
 pub fn execute_uninstall(
     plan: UninstallPlan,
     ignore_list: [str],
     mode: bowie.safety.DeleteMode,
     trash_dir: str,
     mut logger: OpLogger,
-) -> UninstallReport needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+) -> UninstallReport needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Poll } {
+    let prog: LiveProgress = LiveProgress.silent()
+    execute_uninstall_live(plan, ignore_list, mode, trash_dir, mut logger, mut prog)
+}
+
+/// Live-streaming uninstall executor showing real-time bundle & cache removal steps.
+pub fn execute_uninstall_live(
+    plan: UninstallPlan,
+    ignore_list: [str],
+    mode: bowie.safety.DeleteMode,
+    trash_dir: str,
+    mut logger: OpLogger,
+    mut prog: LiveProgress,
+) -> UninstallReport needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Poll } {
     let dry_run: bool = mode is .DryRun
     let permanent: bool = mode is .Permanent
     if !plan.refused_reason.is_empty() {
@@ -367,9 +405,11 @@ pub fn execute_uninstall(
     let failed_count: u64 = 0
     let total_bytes_freed: u64 = 0
 
+    prog.set_total(plan.app_files.len())
     for i in 0..plan.app_files.len() {
         let p: str = plan.app_files[i].clone()
         let is_bundle: bool = i == 0
+        prog.tick_active("Processing ${path_basename(p)}...")
         let est: u64 = measure_tree(p, ignore_list, 0).bytes
         let validated: bowie.safety.ValidatedPath = try {
             bowie.safety.validate_path(p, ignore_list)?
@@ -406,6 +446,7 @@ pub fn execute_uninstall(
                 logger.record(o.action, o.path, est, o.dest, "uninstall:${plan.app.name}")
                 removed_count += 1
                 total_bytes_freed = std.u64.saturating_add(total_bytes_freed, est)
+                prog.record(1, est, 1, false, "✓ ${path_basename(p)} · ${format_bytes(est, prog.binary)} ${o.action}")
                 results.push(CleanExecItem {
                     category: "Uninstall",
                     label: path_basename(p),
@@ -417,6 +458,7 @@ pub fn execute_uninstall(
             .Err(err_msg) => {
                 logger.record("FAILED", p, 0, "", err_msg)
                 failed_count += 1
+                prog.record(1, 0, 0, false, "✗ ${path_basename(p)} · ${err_msg}")
                 results.push(CleanExecItem {
                     category: "Uninstall",
                     label: path_basename(p),

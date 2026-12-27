@@ -82,6 +82,36 @@ pub fn read_key_raw() -> KeyEvent needs { std.sys.Stdio } {
     .Char { ch: b0 }
 }
 
+/// Waits up to `timeout_ns` for a keypress on stdin using kernel `kqueue` (macOS) / `epoll` (Linux).
+/// Returns `.None` on timeout or if stdin cannot be polled (never blocks past `timeout_ns`).
+pub fn read_key_timeout(timeout_ns: u64) -> Option<KeyEvent> needs { std.sys.Stdio, std.sys.Poll } {
+    let p_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let Some(poller) = p_opt else { return .None }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let reg_ok: bool = try {
+        std.sys.Poll.register(mut poller, 0i32, std.sys.Token { raw: 1u64 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !reg_ok { return .None }
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+    let n: u64 = (try std.sys.Poll.wait(mut poller, mut evs, .Some(timeout_ns))).ok() ?? 0
+    if n == 0 { return .None }
+    .Some(read_key_raw())
+}
+
+/// Instant non-blocking check whether the user pressed `Esc`, `q`, or `Ctrl-C` to cancel a scan.
+pub fn poll_cancel_key() -> bool needs { std.sys.Stdio, std.sys.Poll } {
+    match read_key_timeout(0u64) {
+        .Some(.Esc) | .Some(.CtrlC) | .Some(.Eof) => true,
+        .Some(.Char { ch }) if ch == 'q' || ch == 'Q' => true,
+        _ => false,
+    }
+}
+
 /// Reads a single trimmed line from stdin (fallback for non-raw / line-buffered prompts).
 /// Drains past 4096 bytes up to `\n` so oversized lines never spill into the next prompt.
 pub fn read_stdin_line() -> Option<str> needs { std.sys.Stdio } {
@@ -172,15 +202,254 @@ pub fn scan_progress_clear() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_err_bytes("\r\x1b[K")?
 }
 
-/// Draws a clean full-screen scanning card inside the active raw-mode alternate screen.
+/// Draws a compact fallback loading card inside raw mode (prefer `LiveProgress` for streaming HUDs).
 pub fn tui_draw_loading(title: str, detail: str, color: bool) needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
     let (w, _) = tui_term_size()
-    let out: str = "\x1b[H\x1b[2J"
+    let out: str = "\x1b[H"
     out.push(card_top(title, w, color))
-    out.push(card_line("${crimson(color, "▸")} ${bold(color, detail)}", w, color))
+    out.push(card_line("${crimson(color, "⠋")} ${bold(color, detail)}", w, color))
     out.push(card_line(dim(color, "Read-only scan in progress — nothing is being modified."), w, color))
     out.push(card_bottom(w, color))
+    out.push("\x1b[J")
     raw_write(out)?
+}
+
+/// Configuration for initializing a live, zero-flicker streaming progress HUD.
+pub struct ProgressSpec {
+    pub title: str,
+    pub badge_kind: str = "readonly",
+    pub badge_text: str = "READ-ONLY · 0 FILES MODIFIED",
+    pub counter_label: str = "Found",
+    pub footer: str = "Esc / q cancel scan",
+    pub total: u64 = 0,
+    pub allow_cancel: bool = true,
+}
+
+/// Real-time streaming progress HUD rendered inside the active raw-mode TUI during scans and actions.
+/// - Animated single-width Braille spinner (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`)
+/// - Live determinate or pulsing progress bar + elapsed clock + cache hit counter
+/// - Rolling last-5 activity feed showing exact items discovered or processed
+/// - Non-blocking `Esc` / `q` / `Ctrl-C` cancellation check between steps
+/// - Zero-overhead no-op (`LiveProgress.silent()`) for CLI / JSON / unit tests!
+pub struct LiveProgress {
+    pub enabled: bool = false,
+    pub color: bool = true,
+    pub binary: bool = false,
+    pub title: str = "",
+    pub badge_kind: str = "readonly",
+    pub badge_text: str = "",
+    pub active_item: str = "",
+    pub counter_label: str = "Found",
+    pub footer: str = "",
+    pub done: u64 = 0,
+    pub total: u64 = 0,
+    pub bytes_acc: u64 = 0,
+    pub items_acc: u64 = 0,
+    pub cached_hits: u64 = 0,
+    pub started_ns: u64 = 0,
+    pub last_draw_ns: u64 = 0,
+    pub frame: u64 = 0,
+    pub recent: Vec<str> = [],
+    pub allow_cancel: bool = true,
+    pub cancelled: bool = false,
+}
+
+/// Returns a disabled no-op `LiveProgress` (used by non-interactive CLI, `--json`, and unit tests).
+pub fn LiveProgress.silent() -> LiveProgress {
+    LiveProgress { enabled: false }
+}
+
+/// Starts a live streaming HUD and immediately renders Frame 0.
+pub fn LiveProgress.start(
+    spec: ProgressSpec,
+    initial_active: str,
+    opts: RenderOpts,
+) -> LiveProgress needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock } {
+    let now: u64 = std.sys.Clock.now()
+    let p: LiveProgress = LiveProgress {
+        enabled: true,
+        color: opts.color,
+        binary: opts.binary,
+        title: spec.title.clone(),
+        badge_kind: spec.badge_kind.clone(),
+        badge_text: spec.badge_text.clone(),
+        active_item: initial_active.clone(),
+        counter_label: spec.counter_label.clone(),
+        footer: spec.footer.clone(),
+        done: 0,
+        total: spec.total,
+        bytes_acc: 0,
+        items_acc: 0,
+        cached_hits: 0,
+        started_ns: now,
+        last_draw_ns: 0,
+        frame: 0,
+        recent: [],
+        allow_cancel: spec.allow_cancel,
+        cancelled: false,
+    }
+    p.draw(true)
+    p
+}
+
+/// Updates the total expected step count once discovered (e.g., total apps or dirs).
+pub fn LiveProgress.set_total(mut p: LiveProgress, total: u64) {
+    if !p.enabled { return }
+    p.total = total
+}
+
+priv fn spinner_glyph(frame: u64) -> str {
+    let glyphs: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+    glyphs[frame % 10].clone()
+}
+
+priv fn pulse_bar(frame: u64, width: u64) -> str {
+    let w: u64 = if width < 6 { 6 } else { width }
+    let seg: u64 = 5
+    let span: u64 = if w > seg { w - seg } else { 1 }
+    let cycle: u64 = span * 2
+    let step: u64 = frame % cycle
+    let pos: u64 = if step <= span { step } else { cycle - step }
+    let out: str = ""
+    for i in 0..w {
+        if i >= pos && i < pos + seg {
+            out.push("█")
+        } else {
+            out.push("░")
+        }
+    }
+    out
+}
+
+priv fn format_elapsed_tenths(elapsed_ns: u64) -> str {
+    let tenths: u64 = elapsed_ns / 100_000_000u64
+    let secs: u64 = tenths / 10
+    let rem: u64 = tenths % 10
+    "${secs}.${rem}s"
+}
+
+/// Updates the currently active item line, checks for `Esc`/`q` cancellation, and redraws smoothly.
+pub fn LiveProgress.tick_active(mut p: LiveProgress, active: str) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
+    if !p.enabled { return }
+    p.active_item = active.clone()
+    p.frame = std.u64.saturating_add(p.frame, 1)
+    if p.allow_cancel && !p.cancelled {
+        if poll_cancel_key() {
+            p.cancelled = true
+            p.active_item = "Cancelling scan cleanly..."
+            p.draw(true)
+            return
+        }
+    }
+    p.draw(false)
+}
+
+/// Records one completed step/wave, appends to the rolling 5-item activity feed, and redraws smoothly.
+pub fn LiveProgress.record(
+    mut p: LiveProgress,
+    step_inc: u64,
+    bytes_delta: u64,
+    items_delta: u64,
+    from_cache: bool,
+    feed_line: str,
+) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
+    if !p.enabled { return }
+    p.done = std.u64.saturating_add(p.done, step_inc)
+    p.bytes_acc = std.u64.saturating_add(p.bytes_acc, bytes_delta)
+    p.items_acc = std.u64.saturating_add(p.items_acc, items_delta)
+    if from_cache { p.cached_hits = std.u64.saturating_add(p.cached_hits, 1) }
+    p.frame = std.u64.saturating_add(p.frame, 1)
+    if !feed_line.is_empty() {
+        p.recent.push(feed_line.clone())
+        if p.recent.len() > 5 {
+            let trimmed: Vec<str> = []
+            for i in (p.recent.len() - 5)..p.recent.len() {
+                trimmed.push(p.recent[i].clone())
+            }
+            p.recent = trimmed
+        }
+    }
+    if p.allow_cancel && !p.cancelled {
+        if poll_cancel_key() {
+            p.cancelled = true
+            p.active_item = "Cancelling scan cleanly..."
+            p.draw(true)
+            return
+        }
+    }
+    let at_end: bool = p.total > 0 && p.done >= p.total
+    p.draw(at_end)
+}
+
+/// Renders the live HUD frame with `\x1b[H...\x1b[J` (zero full-screen blanking flicker!).
+pub fn LiveProgress.draw(mut p: LiveProgress, force: bool) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock } {
+    if !p.enabled { return }
+    let now: u64 = std.sys.Clock.now()
+    if !force && p.last_draw_ns > 0 && now >= p.last_draw_ns && (now - p.last_draw_ns) < 55_000_000u64 {
+        return
+    }
+    p.last_draw_ns = now
+    let elapsed_s: str = format_elapsed_tenths(if now >= p.started_ns { now - p.started_ns } else { 0 })
+    let color: bool = p.color
+    let (w, _) = tui_term_size()
+    let spin: str = crimson(color, spinner_glyph(p.frame))
+    let badge_s: str = if p.badge_kind == "readonly" {
+        pill_readonly(color, p.badge_text)
+    } else if p.badge_kind == "warn" {
+        pill_preview(color, p.badge_text)
+    } else {
+        pill_done(color, p.badge_text)
+    }
+    let cache_part: str = if p.cached_hits > 0 { "  ·  » ${p.cached_hits} cached" } else { "" }
+
+    let out: str = "\x1b[H"
+    out.push(card_top(p.title, w, color))
+    out.push(card_line("${spin}  ${badge_s}  ${dim(color, "${elapsed_s}${cache_part}")}", w, color))
+
+    if p.total > 0 {
+        let clamped_done: u64 = if p.done > p.total { p.total } else { p.done }
+        let pct: f64 = (clamped_done.to_f64() * 100.0) / p.total.to_f64()
+        let bar: str = crimson(color, render_bar(pct, 22))
+        let pct_s: str = pad_left("${pct.to_u64()}%", 4)
+        let summary_tail: str = if p.bytes_acc > 0 {
+            "  ·  ${p.counter_label} ${green(color, bold(color, format_bytes(p.bytes_acc, p.binary)))}"
+        } else if p.items_acc > 0 {
+            "  ·  ${p.counter_label} ${p.items_acc}"
+        } else {
+            ""
+        }
+        out.push(card_line("${bar} ${bold(color, pct_s)} ${dim(color, "(${clamped_done}/${p.total})")}${summary_tail}", w, color))
+    } else {
+        let bar: str = crimson(color, pulse_bar(p.frame, 22))
+        let summary_tail: str = if p.bytes_acc > 0 {
+            "  ·  ${p.counter_label} ${green(color, bold(color, format_bytes(p.bytes_acc, p.binary)))}"
+        } else if p.items_acc > 0 {
+            "  ·  ${p.counter_label} ${p.items_acc}"
+        } else {
+            ""
+        }
+        out.push(card_line("${bar} ${dim(color, "${p.done} checked")}${summary_tail}", w, color))
+    }
+
+    out.push(card_divider(w, color))
+    for i in 0..p.recent.len() {
+        out.push(card_line(dim(color, sanitize_terminal_text(p.recent[i])), w, color))
+    }
+    if !p.active_item.is_empty() {
+        out.push(card_line("${crimson(color, "▸")} ${bold(color, sanitize_terminal_text(p.active_item))}", w, color))
+    }
+    out.push(card_divider(w, color))
+    let hint_line: str = if p.cancelled {
+        yellow(color, "Stopping at safe checkpoint — returning partial results...")
+    } else {
+        dim(color, p.footer)
+    }
+    out.push(card_line(hint_line, w, color))
+    out.push(card_bottom(w, color))
+    out.push("\x1b[J")
+    try { raw_write(out)? } catch {
+        std.sys.IoError { .. } => { p.enabled = false },
+    }
 }
 
 /// One row inside an interactive paginated checklist (`Clean`, `Purge`, `Installer`, `Optimize`).
@@ -259,6 +528,7 @@ pub enum ChecklistAction {
 pub enum ResultAction {
     Back,
     Rescan,
+    History,
 }
 
 /// Outcome returned from the interactive application picker.
@@ -434,6 +704,7 @@ pub struct ResultScreen {
     pub subtext: str,
     pub footer_note: str,
     pub rows: Vec<ResultRow>,
+    pub show_history_jump: bool = false,
 }
 
 /// Displays a full-screen scrollable result or read-only inspection screen in raw mode.
@@ -487,10 +758,11 @@ pub fn tui_result_screen(screen: ResultScreen, color: bool) -> ResultAction need
         }
         out.push(card_divider(w, color))
         out.push(card_line(dim(color, screen.footer_note), w, color))
+        let h_part: str = if screen.show_history_jump { "h audit log  ·  " } else { "" }
         let nav: str = if screen.rows.len() > 1 {
-            "↑/↓ scroll  ·  r rescan  ·  Enter / Esc / q back"
+            "↑/↓ scroll  ·  ${h_part}r rescan  ·  Enter / Esc / q back"
         } else {
-            "r rescan  ·  Enter / Esc / q back"
+            "${h_part}r rescan  ·  Enter / Esc / q back"
         }
         out.push(card_line(dim(color, nav), w, color))
         out.push(card_bottom(w, color))
@@ -509,6 +781,7 @@ pub fn tui_result_screen(screen: ResultScreen, color: bool) -> ResultAction need
             .Char { ch } if ch == 'j' => if !screen.rows.is_empty() {
                 cursor = if cursor + 1 >= screen.rows.len() { 0 } else { cursor + 1 }
             },
+            .Char { ch } if (ch == 'h' || ch == 'H') && screen.show_history_jump => return .History,
             .Char { ch } if ch == 'r' || ch == 'R' => return .Rescan,
             .Enter | .Esc | .CtrlC | .Eof => return .Back,
             .Char { ch } if ch == 'q' || ch == 'Q' => return .Back,
@@ -611,24 +884,69 @@ priv fn home_menu_items() -> Vec<MenuItem> {
     ]
 }
 
+/// Computes an optional live right-hand badge for Home menu rows from in-session discoveries.
+priv fn home_row_live_tag(cmd: str, sess: SessionCache, binary: bool, fallback: str) -> str {
+    if cmd == "clean" {
+        if sess.clean_plan is .Some(p) {
+            return format_bytes(p.total_size, binary)
+        }
+    } else if cmd == "purge" {
+        if sess.purge_plan is .Some(p) {
+            return format_bytes(p.total_size, binary)
+        }
+    } else if cmd == "slim" {
+        if sess.slim_report is .Some(r) {
+            return format_bytes(r.total_reclaimable_bytes, binary)
+        }
+    } else if cmd == "uninstall" {
+        if sess.installed_apps is .Some(a) {
+            return "${a.len()} apps"
+        }
+    }
+    "[${fallback}]"
+}
+
 /// Interactive raw-mode arrow-key home screen (`↑`/`↓`, `Enter`, or hotkeys `1-9`/`c`/`q`).
-/// Returns the selected command name (or `.None` on quit).
-pub fn tui_home_menu(version: str, color: bool, mut cursor_ref: u64) -> Option<str> needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+/// Shows live session activity & cached discoveries between actions and preserves cursor position.
+pub fn tui_home_menu(
+    version: str,
+    opts: RenderOpts,
+    sess: SessionCache,
+    mut cursor_ref: u64,
+) -> Option<str> needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    let color: bool = opts.color
+    let binary: bool = opts.binary
     let items: Vec<MenuItem> = home_menu_items()
     let cursor: u64 = if cursor_ref < items.len() { cursor_ref } else { 0 }
 
     loop {
         let (w, _) = tui_term_size()
         let inner_body: u64 = if w > 8 { w - 5 } else { 44 }
-        let out: str = "\x1b[H\x1b[2J"
+        let out: str = "\x1b[H"
         out.push(card_top("bowie ${version}", w, color))
         out.push(card_line(bold(color, "Reclaim gigabytes of disk space & monitor Mac/Linux health"), w, color))
-        out.push(card_line(dim(color, "Previewed first · Trash-safe · Zero telemetry · Written in Blood"), w, color))
+        if sess.actions_completed > 0 {
+            let sess_line: str = if sess.session_bytes_freed > 0 {
+                "${green(color, "✓")} ${sanitize_terminal_text(sess.last_activity)}  ·  Session freed: ${green(color, bold(color, format_bytes(sess.session_bytes_freed, binary)))}"
+            } else {
+                "${green(color, "✓")} ${sanitize_terminal_text(sess.last_activity)}  ·  ${sess.actions_completed} action(s) this session"
+            }
+            out.push(card_line(sess_line, w, color))
+        } else if sess.disk.data.dirs.len() > 0 || sess.disk.data.apps.len() > 0 {
+            out.push(card_line(
+                "${green(color, "»")} ${dim(color, "Warm cache ready (${sess.disk.data.dirs.len()} dirs · ${sess.disk.data.apps.len()} apps) · Trash-safe · Zero telemetry")}",
+                w,
+                color,
+            ))
+        } else {
+            out.push(card_line(dim(color, "Previewed first · Trash-safe · Zero telemetry · Written in Blood"), w, color))
+        }
         out.push(card_divider(w, color))
 
         for i in 0..items.len() {
             let is_cur: bool = i == cursor
-            let tag_col: str = pad_left("[${items[i].mode_tag}]", 11)
+            let raw_tag: str = home_row_live_tag(items[i].cmd, sess, binary, items[i].mode_tag)
+            let tag_col: str = pad_left(raw_tag, 11)
             let name_col: str = pad_right(items[i].title, 17)
             let desc_max: u64 = if inner_body > 36 { inner_body - 35 } else { 14 }
             let desc_fit: str = pad_right(truncate_visible(items[i].outcome, desc_max), desc_max)
@@ -637,7 +955,10 @@ pub fn tui_home_menu(version: str, color: bool, mut cursor_ref: u64) -> Option<s
                 out.push(card_line(bg_active(color, pad_right(truncate_visible(row, inner_body), inner_body)), w, color))
             } else {
                 let key_s: str = crimson(color, "${items[i].key}.")
-                let tag_styled: str = if items[i].mode_tag == "read-only" {
+                let has_live: bool = !raw_tag.starts_with("[")
+                let tag_styled: str = if has_live {
+                    green(color, bold(color, tag_col))
+                } else if items[i].mode_tag == "read-only" {
                     cyan(color, tag_col)
                 } else if items[i].mode_tag == "trash" {
                     green(color, tag_col)
@@ -652,6 +973,7 @@ pub fn tui_home_menu(version: str, color: bool, mut cursor_ref: u64) -> Option<s
         out.push(card_line("${crimson(color, "▸")} ${items[cursor].explain}", w, color))
         out.push(card_line(dim(color, "↑/↓ move  ·  Enter open  ·  1-9 / c jump  ·  q quit"), w, color))
         out.push(card_bottom(w, color))
+        out.push("\x1b[J")
         raw_write(out)?
 
         match read_key_raw() {
@@ -693,20 +1015,49 @@ pub fn run_interactive_analyze(
     opts: RenderOpts,
     mut logger: OpLogger,
     mut sess: SessionCache,
-) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Poll } fails { std.sys.IoError } {
     let binary: bool = opts.binary
     let color: bool = opts.color
     let current: str = bowie.safety.normalize_lexical_path(start_path)
     let now_s: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
-    if !sess.analyze_reports.contains_str(current) {
-        tui_draw_loading("bowie analyze", "Scanning ${shorten_home(current, home)} (caching subtrees)...", color)?
+    let init_prog: LiveProgress = if !sess.analyze_reports.contains_str(current) {
+        LiveProgress.start(
+            ProgressSpec {
+                title: "bowie analyze · ${shorten_home(current, home)}",
+                badge_kind: "readonly",
+                badge_text: "READ-ONLY · SCANNING DISK",
+                counter_label: "Measured",
+                footer: "Esc / q stop early & view results collected so far",
+                total: 0,
+                allow_cancel: true,
+            },
+            "Listing ${shorten_home(current, home)}...",
+            opts,
+        )
+    } else {
+        LiveProgress.silent()
     }
     let t0: u64 = std.sys.Clock.now()
-    let rep: AnalyzeReport = analyze_path_cached(current, ignore_list, top_n, 10_000_000, AnalyzeOpts { now_secs: now_s, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk)
+    let rep: AnalyzeReport = analyze_path_live(
+        current,
+        ignore_list,
+        top_n,
+        10_000_000,
+        AnalyzeOpts { now_secs: now_s, use_cache: true, use_native_du: true },
+        mut sess.analyze_reports,
+        mut sess.disk,
+        mut init_prog,
+    )
     let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000
     let cursor: u64 = 0
     let scroll: u64 = 0
-    let toast: str = if elapsed_ms < 25 { green(color, "» instant (${elapsed_ms} ms from cache)") } else { dim(color, "scanned in ${elapsed_ms} ms · subtrees cached for instant browsing") }
+    let toast: str = if init_prog.cancelled {
+        yellow(color, "Stopped early (${elapsed_ms} ms) — showing ${rep.entries.len()} measured entries")
+    } else if elapsed_ms < 30 {
+        green(color, "» instant (${elapsed_ms} ms from cache)")
+    } else {
+        dim(color, "scanned in ${elapsed_ms} ms · cached for instant reopening")
+    }
 
     loop {
         let (w, term_rows) = tui_term_size()
@@ -785,13 +1136,29 @@ pub fn run_interactive_analyze(
                 if entry.is_dir {
                     current = entry.path
                     let ns: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
-                    if !sess.analyze_reports.contains_str(current) {
-                        tui_draw_loading("bowie analyze", "Scanning ${shorten_home(current, home)}...", color)?
+                    let sub_prog: LiveProgress = if !sess.analyze_reports.contains_str(current) {
+                        LiveProgress.start(
+                            ProgressSpec {
+                                title: "bowie analyze · ${shorten_home(current, home)}",
+                                badge_kind: "readonly",
+                                badge_text: "READ-ONLY · SCANNING DISK",
+                                counter_label: "Measured",
+                                footer: "Esc / q stop early & view partial results",
+                                total: 0,
+                                allow_cancel: true,
+                            },
+                            "Opening ${shorten_home(current, home)}...",
+                            opts,
+                        )
+                    } else {
+                        LiveProgress.silent()
                     }
                     let t1: u64 = std.sys.Clock.now()
-                    rep = analyze_path_cached(current, ignore_list, top_n, 10_000_000, AnalyzeOpts { now_secs: ns, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk)
+                    rep = analyze_path_live(current, ignore_list, top_n, 10_000_000, AnalyzeOpts { now_secs: ns, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk, mut sub_prog)
                     let ms1: u64 = (std.sys.Clock.now() - t1) / 1_000_000
-                    if ms1 < 25 { toast = green(color, "» cached (${ms1} ms)") }
+                    if sub_prog.cancelled { toast = yellow(color, "Stopped early (${ms1} ms)") }
+                    else if ms1 < 30 { toast = green(color, "» cached (${ms1} ms)") }
+                    else { toast = dim(color, "scanned in ${ms1} ms") }
                     cursor = 0
                     scroll = 0
                 } else {
@@ -803,13 +1170,28 @@ pub fn run_interactive_analyze(
                 if par != current {
                     current = par
                     let ns: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
-                    if !sess.analyze_reports.contains_str(current) {
-                        tui_draw_loading("bowie analyze", "Scanning ${shorten_home(current, home)}...", color)?
+                    let up_prog: LiveProgress = if !sess.analyze_reports.contains_str(current) {
+                        LiveProgress.start(
+                            ProgressSpec {
+                                title: "bowie analyze · ${shorten_home(current, home)}",
+                                badge_kind: "readonly",
+                                badge_text: "READ-ONLY · SCANNING DISK",
+                                counter_label: "Measured",
+                                footer: "Esc / q stop early & view partial results",
+                                total: 0,
+                                allow_cancel: true,
+                            },
+                            "Loading ${shorten_home(current, home)}...",
+                            opts,
+                        )
+                    } else {
+                        LiveProgress.silent()
                     }
                     let t1: u64 = std.sys.Clock.now()
-                    rep = analyze_path_cached(current, ignore_list, top_n, 10_000_000, AnalyzeOpts { now_secs: ns, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk)
+                    rep = analyze_path_live(current, ignore_list, top_n, 10_000_000, AnalyzeOpts { now_secs: ns, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk, mut up_prog)
                     let ms1: u64 = (std.sys.Clock.now() - t1) / 1_000_000
-                    if ms1 < 25 { toast = green(color, "» cached (${ms1} ms)") }
+                    if up_prog.cancelled { toast = yellow(color, "Stopped early (${ms1} ms)") }
+                    else if ms1 < 30 { toast = green(color, "» cached (${ms1} ms)") }
                     cursor = 0
                     scroll = 0
                 }
@@ -817,11 +1199,23 @@ pub fn run_interactive_analyze(
             .Char { ch } if ch == 'r' || ch == 'R' => {
                 session_invalidate_path(mut sess, current)
                 let ns: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
-                tui_draw_loading("bowie analyze", "Rescanning ${shorten_home(current, home)} from disk...", color)?
+                let re_prog: LiveProgress = LiveProgress.start(
+                    ProgressSpec {
+                        title: "bowie analyze · rescanning",
+                        badge_kind: "readonly",
+                        badge_text: "READ-ONLY · LIVE RESCAN",
+                        counter_label: "Measured",
+                        footer: "Esc / q stop early & view partial results",
+                        total: 0,
+                        allow_cancel: true,
+                    },
+                    "Rescanning ${shorten_home(current, home)} from disk...",
+                    opts,
+                )
                 let t1: u64 = std.sys.Clock.now()
-                rep = analyze_path_cached(current, ignore_list, top_n, 10_000_000, AnalyzeOpts { now_secs: ns, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk)
+                rep = analyze_path_live(current, ignore_list, top_n, 10_000_000, AnalyzeOpts { now_secs: ns, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk, mut re_prog)
                 let ms1: u64 = (std.sys.Clock.now() - t1) / 1_000_000
-                toast = dim(color, "Rescanned in ${ms1} ms")
+                toast = if re_prog.cancelled { yellow(color, "Stopped early (${ms1} ms)") } else { dim(color, "Rescanned in ${ms1} ms") }
             },
             .Char { ch } if ch == 'd' || ch == 'D' => if !rep.entries.is_empty() {
                 let target: AnalyzeEntry = rep.entries[cursor].clone()
@@ -862,9 +1256,22 @@ pub fn run_interactive_analyze(
                                 .Ok(o) => {
                                     logger.record(o.action, o.path, target.size, o.dest, "analyze")
                                     session_invalidate_path(mut sess, target.path)
+                                    session_record_activity(mut sess, target.size, 1, "Trashed ${sanitize_terminal_text(target.name)} (Analyze)")
                                     let ns: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
-                                    tui_draw_loading("bowie analyze", "Refreshing ${shorten_home(current, home)}...", color)?
-                                    rep = analyze_path_cached(current, ignore_list, top_n, 10_000_000, AnalyzeOpts { now_secs: ns, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk)
+                                    let ref_prog: LiveProgress = LiveProgress.start(
+                                        ProgressSpec {
+                                            title: "bowie analyze · refreshing",
+                                            badge_kind: "readonly",
+                                            badge_text: "UPDATING VIEW",
+                                            counter_label: "Measured",
+                                            footer: "Recalculating ${shorten_home(current, home)}...",
+                                            total: 0,
+                                            allow_cancel: false,
+                                        },
+                                        "Refreshing ${shorten_home(current, home)}...",
+                                        opts,
+                                    )
+                                    rep = analyze_path_live(current, ignore_list, top_n, 10_000_000, AnalyzeOpts { now_secs: ns, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk, mut ref_prog)
                                     toast = green(color, "✓ Moved '${sanitize_terminal_text(target.name)}' to Trash")
                                 },
                                 .Err(e) => {
@@ -883,23 +1290,87 @@ pub fn run_interactive_analyze(
     }
 }
 
-/// Interactive raw-mode live health dashboard (`r` refresh, `Esc`/`q` back).
-pub fn run_interactive_status(opts: RenderOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+/// Interactive raw-mode live health dashboard with automatic 2-second streaming refresh
+/// (`p` pause/resume live, `r` refresh immediately, `Esc`/`q` back).
+pub fn run_interactive_status(opts: RenderOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Poll } fails { std.sys.IoError } {
     let color: bool = opts.color
+    let live_auto: bool = true
+    let sample_n: u64 = 0
+    let st_opt: Option<SystemStatus> = .None
+    let last_ms: u64 = 0
+
     loop {
-        tui_draw_loading("bowie status", "Sampling CPU, memory, disk, battery & processes...", color)?
-        let st: SystemStatus = collect_system_status()
-        let out: str = "\x1b[H\x1b[2J"
+        if st_opt is .None {
+            let prog: LiveProgress = LiveProgress.start(
+                ProgressSpec {
+                    title: "bowie status · sampling hardware",
+                    badge_kind: "readonly",
+                    badge_text: "READ-ONLY · LIVE MONITOR",
+                    counter_label: "Probes",
+                    footer: "Sampling CPU, memory, APFS disk, battery & processes in parallel...",
+                    total: 0,
+                    allow_cancel: false,
+                },
+                "Running parallel OS telemetry probes...",
+                opts,
+            )
+            let t0: u64 = std.sys.Clock.now()
+            let fresh: SystemStatus = collect_system_status()
+            last_ms = (std.sys.Clock.now() - t0) / 1_000_000
+            sample_n += 1
+            let _ = prog
+            st_opt = .Some(fresh)
+        }
+        let Some(st) = st_opt else { return }
+
+        let mode_pill: str = if live_auto {
+            pill_done(color, "● LIVE 2s")
+        } else {
+            pill_preview(color, "PAUSED")
+        }
+        let out: str = "\x1b[H"
         out.push(render_status_dashboard(st, opts))
-        out.push("\n  ${pill_readonly(color, "READ-ONLY")}  ${dim(color, "r refresh now  ·  Esc / q back")}\n")
+        out.push("\n  ${mode_pill}  ${dim(color, "sample #${sample_n} (${last_ms} ms)  ·  p pause/resume  ·  r refresh  ·  Esc / q back")}\n")
+        out.push("\x1b[J")
         raw_write(out)?
 
-        match read_key_raw() {
-            .Char { ch } if ch == 'r' || ch == 'R' => continue,
-            .Esc | .CtrlC | .Eof => return,
-            .Char { ch } if ch == 'q' || ch == 'Q' => return,
-            .Enter => return,
-            _ => continue,
+        let key_opt: Option<KeyEvent> = if live_auto {
+            read_key_timeout(2_000_000_000u64)
+        } else {
+            .Some(read_key_raw())
+        }
+        match key_opt {
+            .None => {
+                // Auto-refresh smoothly IN PLACE (no blank loading screen flash!)
+                let pulse_line: str = "\x1b[H"
+                pulse_line.push(render_status_dashboard(st, opts))
+                pulse_line.push("\n  ${pill_readonly(color, "⠋ SAMPLING")}  ${dim(color, "updating live metrics...  ·  p pause  ·  Esc / q back")}\n")
+                pulse_line.push("\x1b[J")
+                raw_write(pulse_line)?
+                let t0: u64 = std.sys.Clock.now()
+                let fresh: SystemStatus = collect_system_status()
+                last_ms = (std.sys.Clock.now() - t0) / 1_000_000
+                sample_n += 1
+                st_opt = .Some(fresh)
+            },
+            .Some(.Char { ch }) if ch == 'p' || ch == 'P' || ch == ' ' => {
+                live_auto = !live_auto
+            },
+            .Some(.Char { ch }) if ch == 'r' || ch == 'R' => {
+                let pulse_line: str = "\x1b[H"
+                pulse_line.push(render_status_dashboard(st, opts))
+                pulse_line.push("\n  ${pill_readonly(color, "⠋ SAMPLING")}  ${dim(color, "refreshing now...")}\n")
+                pulse_line.push("\x1b[J")
+                raw_write(pulse_line)?
+                let t0: u64 = std.sys.Clock.now()
+                let fresh: SystemStatus = collect_system_status()
+                last_ms = (std.sys.Clock.now() - t0) / 1_000_000
+                sample_n += 1
+                st_opt = .Some(fresh)
+            },
+            .Some(.Esc) | .Some(.CtrlC) | .Some(.Eof) | .Some(.Enter) => return,
+            .Some(.Char { ch }) if ch == 'q' || ch == 'Q' => return,
+            _ => (),
         }
     }
 }

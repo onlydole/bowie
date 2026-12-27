@@ -80,7 +80,18 @@ pub fn run_optimize(
     target: OptimizeTarget,
     opts: OptimizeOptions,
     mut logger: OpLogger,
-) -> OptimizeReport needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+) -> OptimizeReport needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Poll } {
+    let prog: LiveProgress = LiveProgress.silent()
+    run_optimize_live(target, opts, mut logger, mut prog)
+}
+
+/// Live-streaming OS optimization executor showing each task as it runs.
+pub fn run_optimize_live(
+    target: OptimizeTarget,
+    opts: OptimizeOptions,
+    mut logger: OpLogger,
+    mut prog: LiveProgress,
+) -> OptimizeReport needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Poll } {
     let is_mac: bool = std.os.target() is .MacOs
     let results: Vec<OptimizeTaskResult> = []
     let applied: u64 = 0
@@ -90,9 +101,12 @@ pub fn run_optimize(
     let want_dns: bool = (target is .All) || (target is .Dns)
     let want_caches: bool = (target is .All) || (target is .Caches)
     let want_purgeable: bool = target is .Purgeable
+    let total_tasks: u64 = (if want_dns { 1 } else { 0 }) + (if want_caches { 1 } else { 0 }) + (if want_purgeable { 1 } else { 0 })
+    prog.set_total(total_tasks)
 
     // 1. Refresh DNS resolver cache
     if want_dns {
+        prog.tick_active("Flushing DNS resolver cache...")
         if opts.dry_run {
             skipped += 1
             logger.record("DRY_RUN", "optimize:dns", 0, "", "would flush DNS cache")
@@ -141,7 +155,12 @@ pub fn run_optimize(
     }
 
     // 2. Refresh QuickLook thumbnails (macOS) / Fontconfig cache (Linux)
+    if want_dns {
+        let last_st: str = if !results.is_empty() { results[results.len() - 1].status } else { "done" }
+        prog.record(1, 0, 1, false, "✓ DNS cache refresh · ${last_st}")
+    }
     if want_caches {
+        prog.tick_active(if is_mac { "Resetting QuickLook thumbnail cache..." } else { "Rebuilding fontconfig cache..." })
         if opts.dry_run {
             skipped += 1
             let desc: str = if is_mac { "would reset QuickLook thumbnail cache" } else { "would rebuild fontconfig cache" }
@@ -191,7 +210,12 @@ pub fn run_optimize(
     }
 
     // 3. APFS local snapshot thinning — NEVER part of `all`; requires explicit `--confirm-snapshots`.
+    if want_caches {
+        let last_st: str = if !results.is_empty() { results[results.len() - 1].status } else { "done" }
+        prog.record(1, 0, 1, false, "✓ ${if is_mac { "QuickLook cache" } else { "Fontconfig cache" }} · ${last_st}")
+    }
     if want_purgeable {
+        prog.tick_active("Thinning local APFS Time Machine snapshots...")
         if !is_mac {
             skipped += 1
             logger.record("SKIPPED", "optimize:purgeable", 0, "", "APFS local snapshot thinning is macOS-only")

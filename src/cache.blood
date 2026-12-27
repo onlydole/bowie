@@ -481,7 +481,8 @@ pub fn cache_clear_all(mut cache: ScanCache) {
 }
 
 /// In-session TUI cache shared across all screens inside `bowie` interactive mode so
-/// switching between Clean, Purge, Analyze, Uninstall, and Slim is instantaneous.
+/// switching between Clean, Purge, Analyze, Uninstall, and Slim is instantaneous,
+/// and the Home menu reflects live session totals & discovered sizes.
 pub struct SessionCache {
     pub disk: ScanCache,
     pub clean_plan: Option<CleanPlan> = .None,
@@ -489,6 +490,23 @@ pub struct SessionCache {
     pub installed_apps: Option<Vec<InstalledApp>> = .None,
     pub slim_report: Option<SlimReport> = .None,
     pub analyze_reports: Map<str, AnalyzeReport> = Map.new(),
+    pub actions_completed: u64 = 0,
+    pub session_bytes_freed: u64 = 0,
+    pub session_items_affected: u64 = 0,
+    pub last_activity: str = "",
+}
+
+/// Records a completed user action onto the live Home session strip.
+pub fn session_record_activity(
+    mut sess: SessionCache,
+    bytes_freed: u64,
+    items_affected: u64,
+    summary: str,
+) {
+    sess.actions_completed = std.u64.saturating_add(sess.actions_completed, 1)
+    sess.session_bytes_freed = std.u64.saturating_add(sess.session_bytes_freed, bytes_freed)
+    sess.session_items_affected = std.u64.saturating_add(sess.session_items_affected, items_affected)
+    sess.last_activity = summary.clone()
 }
 
 /// Invalidates in-session plans & memoized analyze reports affected by a mutation at `path`.

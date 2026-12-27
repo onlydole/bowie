@@ -80,13 +80,23 @@ priv fn default_installer_roots(home: str) -> Vec<InstallerRoot> {
     ]
 }
 
-/// Scans standard installer directories (or an explicit path) without following symlinks
-/// beneath scan roots.
-pub fn scan_installers(
+/// Scans standard installer directories (silent wrapper for tests).
+priv fn scan_installers(
     home: str,
     explicit_path: Option<str>,
     ignore_list: [str],
-) -> InstallerPlan needs { std.sys.Fs } {
+) -> InstallerPlan needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
+    let prog: LiveProgress = LiveProgress.silent()
+    scan_installers_live(home, explicit_path, ignore_list, mut prog)
+}
+
+/// Live-streaming installer scanner with real-time HUD updates and `Esc` cancel.
+pub fn scan_installers_live(
+    home: str,
+    explicit_path: Option<str>,
+    ignore_list: [str],
+    mut prog: LiveProgress,
+) -> InstallerPlan needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
     let roots: Vec<InstallerRoot> = match explicit_path {
         .Some(p) => {
             let abs: str = (try absolutize_cli_path(p, home)).ok() ?? expand_tilde(p, home)
@@ -94,15 +104,27 @@ pub fn scan_installers(
         },
         .None => default_installer_roots(home),
     }
+    prog.set_total(roots.len())
     let candidates: Vec<InstallerCandidate> = []
     let total_size: u64 = 0
 
     for r in roots {
+        if prog.cancelled { break }
+        prog.tick_active("Scanning ${r.label}...")
+        if prog.cancelled { break }
         let exists: bool = (try std.sys.Fs.exists(r.path)).ok() ?? false
-        if !exists { continue }
-        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(r.path)? } catch {
-            std.sys.IoError { .. } => continue,
+        if !exists {
+            prog.record(1, 0, 0, false, "")
+            continue
         }
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(r.path)? } catch {
+            std.sys.IoError { .. } => {
+                prog.record(1, 0, 0, false, "")
+                continue
+            },
+        }
+        let root_found: u64 = 0
+        let root_bytes: u64 = 0
         for e in entries {
             // Never follow symlinks beneath scan roots.
             if !(e.kind is .File) { continue }
@@ -114,6 +136,8 @@ pub fn scan_installers(
             }
             if !(st.kind is .File) { continue }
             total_size = std.u64.saturating_add(total_size, st.len)
+            root_bytes = std.u64.saturating_add(root_bytes, st.len)
+            root_found += 1
             candidates.push(InstallerCandidate {
                 name: e.name.clone(),
                 path: full,
@@ -125,21 +149,39 @@ pub fn scan_installers(
                 selected: !is_ambiguous_installer(e.name),
             })
         }
+        let feed: str = if root_found > 0 {
+            "✓ ${r.label} · ${root_found} installer(s) (${format_bytes(root_bytes, prog.binary)})"
+        } else {
+            ""
+        }
+        prog.record(1, root_bytes, root_found, false, feed)
     }
 
     candidates.sort_by { a, b => b.size.cmp(a.size) }
     InstallerPlan { candidates, total_size }
 }
 
-/// Executes an `InstallerPlan` using `mode` (`Trash` by default, `Permanent`, or `DryRun`),
-/// verifying each file's `FileId` at the deletion boundary.
-pub fn execute_installers(
+/// Executes an `InstallerPlan` (silent wrapper for tests).
+priv fn execute_installers(
     plan: InstallerPlan,
     ignore_list: [str],
     mode: bowie.safety.DeleteMode,
     trash_dir: str,
     mut logger: OpLogger,
-) -> InstallerReport needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+) -> InstallerReport needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Poll } {
+    let prog: LiveProgress = LiveProgress.silent()
+    execute_installers_live(plan, ignore_list, mode, trash_dir, mut logger, mut prog)
+}
+
+/// Live-streaming installer executor showing real-time progress per installer file.
+pub fn execute_installers_live(
+    plan: InstallerPlan,
+    ignore_list: [str],
+    mode: bowie.safety.DeleteMode,
+    trash_dir: str,
+    mut logger: OpLogger,
+    mut prog: LiveProgress,
+) -> InstallerReport needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Poll } {
     let dry_run: bool = mode is .DryRun
     let permanent: bool = mode is .Permanent
     let stamp_secs: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
@@ -148,6 +190,12 @@ pub fn execute_installers(
     let skipped_count: u64 = 0
     let failed_count: u64 = 0
     let total_bytes_freed: u64 = 0
+
+    let sel_n: u64 = 0
+    for item in plan.candidates {
+        if item.selected { sel_n += 1 }
+    }
+    prog.set_total(sel_n)
 
     for item in plan.candidates {
         if !item.selected {
@@ -162,6 +210,7 @@ pub fn execute_installers(
             })
             continue
         }
+        prog.tick_active("Moving ${item.name} (${format_bytes(item.size, prog.binary)})...")
         let validated: bowie.safety.ValidatedPath = try {
             bowie.safety.validate_path(item.path, ignore_list)?
         } catch {
@@ -196,6 +245,7 @@ pub fn execute_installers(
                 logger.record(o.action, o.path, o.bytes_freed, o.dest, "installer")
                 removed_count += 1
                 total_bytes_freed = std.u64.saturating_add(total_bytes_freed, item.size)
+                prog.record(1, item.size, 1, false, "✓ ${item.name} · ${format_bytes(item.size, prog.binary)} ${o.action}")
                 results.push(CleanExecItem {
                     category: "Installer",
                     label: item.name.clone(),
@@ -207,6 +257,7 @@ pub fn execute_installers(
             .Err(err_msg) => {
                 logger.record("FAILED", item.path, 0, "", err_msg)
                 failed_count += 1
+                prog.record(1, 0, 0, false, "✗ ${item.name} · ${err_msg}")
                 results.push(CleanExecItem {
                     category: "Installer",
                     label: item.name.clone(),

@@ -400,7 +400,7 @@ priv fn analyze_path(
     ignore_list: [str],
     top_n: u64,
     large_threshold_bytes: u64,
-) -> AnalyzeReport needs { std.sys.Fs, std.sys.Process } {
+) -> AnalyzeReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
     let dummy_cache: ScanCache = ScanCache { cache_dir: "", data: PersistedScanCache {} }
     let dummy_reports: Map<str, AnalyzeReport> = Map.new()
     analyze_path_cached(
@@ -414,14 +414,7 @@ priv fn analyze_path(
     )
 }
 
-/// Intelligent cached disk analyzer:
-/// 1. O(1) instant hit from in-session `dir_reports` when drilling down or going up!
-/// 2. Mtime-validated persistent `ScanCache` lookup for every child directory (`< 15 ms` warm!)
-/// 3. Parallel 8-way native `du -skPx` batch (`std.sys.run_capture_batch`) for uncached
-///    directories on macOS & Linux — sweeps `$HOME` in seconds instead of timing out,
-///    skips FileProvider cloud mounts, stays on one filesystem (`-x`), and bounds each
-///    subtree to 15s so nothing can ever hang!
-/// 4. Falls back seamlessly to pure-Blood 2-level memoization in sandboxed / `MemFs` tests.
+/// Intelligent cached disk analyzer (silent wrapper for CLI/JSON/tests).
 pub fn analyze_path_cached(
     root: str,
     ignore_list: [str],
@@ -430,7 +423,23 @@ pub fn analyze_path_cached(
     aopts: AnalyzeOpts,
     mut dir_reports: Map<str, AnalyzeReport>,
     mut cache: ScanCache,
-) -> AnalyzeReport needs { std.sys.Fs, std.sys.Process } {
+) -> AnalyzeReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
+    let prog: LiveProgress = LiveProgress.silent()
+    analyze_path_live(root, ignore_list, top_n, large_threshold_bytes, aopts, mut dir_reports, mut cache, mut prog)
+}
+
+/// Live-streaming disk analyzer: runs uncached child directories in parallel 8-worker waves,
+/// streaming every completed wave to `LiveProgress` and supporting live `Esc` cancellation!
+pub fn analyze_path_live(
+    root: str,
+    ignore_list: [str],
+    top_n: u64,
+    large_threshold_bytes: u64,
+    aopts: AnalyzeOpts,
+    mut dir_reports: Map<str, AnalyzeReport>,
+    mut cache: ScanCache,
+    mut prog: LiveProgress,
+) -> AnalyzeReport needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
     let use_cache: bool = aopts.use_cache
     let now_secs: u64 = aopts.now_secs
     let raw_norm: str = bowie.safety.normalize_lexical_path(root)
@@ -525,16 +534,24 @@ pub fn analyze_path_cached(
         ttl_secs: DIR_CACHE_TTL_ANALYZE_SECS,
     }
 
-    // Pending uncached subdirectories to measure in parallel via `std.sys.run_capture_batch`.
+    // Pending uncached subdirectories to measure in parallel waves of 8 via `std.sys.run_capture_batch`.
+    prog.set_total(listing.entries.len())
     let du_names: Vec<str> = []
     let du_paths: Vec<str> = []
     let du_mtimes: Vec<i64> = []
     let du_cmds: Vec<std.sys.Command> = []
 
     for child in listing.entries {
+        if prog.cancelled { break }
         let cpath: str = std.path.join(norm, child.name)
-        if is_virtual_kernfs(cpath) { continue }
-        if compiled_ignore_matches(ci, cpath) { continue }
+        if is_virtual_kernfs(cpath) {
+            prog.record(1, 0, 0, false, "")
+            continue
+        }
+        if compiled_ignore_matches(ci, cpath) {
+            prog.record(1, 0, 0, false, "")
+            continue
+        }
         if is_slow_virtual_cloud_mount(cpath) {
             entries.push(AnalyzeEntry {
                 name: child.name.clone(),
@@ -544,6 +561,7 @@ pub fn analyze_path_cached(
                 is_dir: true,
                 scan_status: "cloud-skipped",
             })
+            prog.record(1, 0, 0, false, "· ${child.name}/ (cloud-skipped)")
             continue
         }
 
@@ -568,6 +586,8 @@ pub fn analyze_path_cached(
                             is_dir: true,
                             scan_status: hit.status.label(),
                         })
+                        let feed_s: str = if hit.bytes >= 1_000_000 { "✓ ${child.name}/ · ${format_bytes(hit.bytes, prog.binary)} (cached)" } else { "" }
+                        prog.record(1, hit.bytes, 1, true, feed_s)
                         continue
                     }
                 }
@@ -669,78 +689,105 @@ pub fn analyze_path_cached(
             is_dir: is_dir_child,
             scan_status: ts.status.label(),
         })
+        prog.record(1, ts.bytes, 1, false, "")
     }
 
-    // Execute all queued directory measurements in parallel (8 concurrent native `du` workers)!
-    if !du_cmds.is_empty() {
-        let batch_out: Vec<std.sys.BytesOutput> = try { std.sys.run_capture_batch(du_cmds, 8)? } catch {
-            std.sys.IoError { .. } => [],
-        }
-        for i in 0..du_paths.len() {
-            let cname: str = du_names[i].clone()
-            let cpath: str = du_paths[i].clone()
-            let cmtime: i64 = du_mtimes[i]
-            let ts: TreeStats = TreeStats { dirs: 1, newest_mtime_ns: cmtime, status: .Unavailable, errors: 1 }
-            let can_cache: bool = false
-            if i < batch_out.len() {
-                let b: std.sys.BytesOutput = batch_out[i]
-                let stdout_s: str = std.text.from_utf8_lossy(b.stdout.view_of())
-                let exit_ok: bool = match b.status {
-                    .Code { code } if code == 0u8 => true,
-                    _ => false,
+    // Execute queued directory measurements in parallel WAVES of 8 so the live TUI HUD
+    // streams newly measured folders continuously and can cancel cleanly on `Esc`!
+    if !du_cmds.is_empty() && !prog.cancelled {
+        let wave_start: u64 = 0
+        while wave_start < du_cmds.len() && !prog.cancelled {
+            let wave_end: u64 = if wave_start + 8 < du_cmds.len() { wave_start + 8 } else { du_cmds.len() }
+            let wave_cmds: Vec<std.sys.Command> = []
+            let wave_preview: str = ""
+            for k in wave_start..wave_end {
+                wave_cmds.push(build_du_cmd(du_paths[k]))
+                if wave_preview.is_empty() {
+                    wave_preview = "${du_names[k]}/"
+                } else if k < wave_start + 3 {
+                    wave_preview.push(", ${du_names[k]}/")
                 }
-                if parse_du_kb(stdout_s) is .Some(kb) {
-                    let bytes: u64 = std.u64.saturating_mul(kb, 1024)
-                    let st_kind: ScanStatus = if b.timed_out || !exit_ok { .Partial } else { .Complete }
-                    let errs: u64 = if st_kind is .Complete { 0 } else { 1 }
-                    ts = TreeStats {
-                        bytes,
-                        files: 0,
-                        dirs: 1,
-                        newest_mtime_ns: cmtime,
-                        status: st_kind,
-                        errors: errs,
+            }
+            let extra_in_wave: u64 = if wave_end - wave_start > 3 { wave_end - wave_start - 3 } else { 0 }
+            if extra_in_wave > 0 { wave_preview.push(" +${extra_in_wave} more") }
+            prog.tick_active("Measuring ${wave_preview}...")
+            if prog.cancelled { break }
+
+            let batch_out: Vec<std.sys.BytesOutput> = try { std.sys.run_capture_batch(wave_cmds, 8)? } catch {
+                std.sys.IoError { .. } => [],
+            }
+            for j in 0..(wave_end - wave_start) {
+                let i: u64 = wave_start + j
+                let cname: str = du_names[i].clone()
+                let cpath: str = du_paths[i].clone()
+                let cmtime: i64 = du_mtimes[i]
+                let ts: TreeStats = TreeStats { dirs: 1, newest_mtime_ns: cmtime, status: .Unavailable, errors: 1 }
+                let can_cache: bool = false
+                if j < batch_out.len() {
+                    let b: std.sys.BytesOutput = batch_out[j]
+                    let stdout_s: str = std.text.from_utf8_lossy(b.stdout.view_of())
+                    let exit_ok: bool = match b.status {
+                        .Code { code } if code == 0u8 => true,
+                        _ => false,
                     }
-                    can_cache = !b.timed_out
-                } else if b.timed_out {
-                    ts = TreeStats {
-                        bytes: 0,
-                        files: 0,
-                        dirs: 1,
-                        newest_mtime_ns: cmtime,
-                        status: .Partial,
-                        errors: 1,
+                    if parse_du_kb(stdout_s) is .Some(kb) {
+                        let bytes: u64 = std.u64.saturating_mul(kb, 1024)
+                        let st_kind: ScanStatus = if b.timed_out || !exit_ok { .Partial } else { .Complete }
+                        let errs: u64 = if st_kind is .Complete { 0 } else { 1 }
+                        ts = TreeStats {
+                            bytes,
+                            files: 0,
+                            dirs: 1,
+                            newest_mtime_ns: cmtime,
+                            status: st_kind,
+                            errors: errs,
+                        }
+                        can_cache = !b.timed_out
+                    } else if b.timed_out {
+                        ts = TreeStats {
+                            bytes: 0,
+                            files: 0,
+                            dirs: 1,
+                            newest_mtime_ns: cmtime,
+                            status: .Partial,
+                            errors: 1,
+                        }
+                        can_cache = true
+                    } else {
+                        ts = measure_tree_core(cpath, ci, 0, mut seen_inodes, mut large_files, mopts, mut cache)
+                        can_cache = true
                     }
-                    // Cache timed-out entry as partial so repeat runs never re-stall;
-                    // pressing `[r] Rescan` or drilling into the folder measures it fresh.
-                    can_cache = true
                 } else {
-                    // Fallback to pure Blood walker if `du` failed with empty stdout.
                     ts = measure_tree_core(cpath, ci, 0, mut seen_inodes, mut large_files, mopts, mut cache)
                     can_cache = true
                 }
-            } else {
-                ts = measure_tree_core(cpath, ci, 0, mut seen_inodes, mut large_files, mopts, mut cache)
-                can_cache = true
-            }
 
-            if use_cache && can_cache {
-                cache_put_dir(mut cache, cpath, cmtime, ts, now_secs)
+                if use_cache && can_cache {
+                    cache_put_dir(mut cache, cpath, cmtime, ts, now_secs)
+                }
+                total_size = std.u64.saturating_add(total_size, ts.bytes)
+                total_files = std.u64.saturating_add(total_files, ts.files)
+                total_dirs = std.u64.saturating_add(total_dirs, ts.dirs)
+                error_count = std.u64.saturating_add(error_count, ts.errors)
+                if !(ts.status is .Complete) { overall_status = .Partial }
+                entries.push(AnalyzeEntry {
+                    name: cname.clone(),
+                    path: cpath,
+                    size: ts.bytes,
+                    files: ts.files,
+                    is_dir: true,
+                    scan_status: ts.status.label(),
+                })
+                let feed: str = if ts.bytes >= 5_000_000 {
+                    "✓ ${cname}/ · ${format_bytes(ts.bytes, prog.binary)}"
+                } else {
+                    ""
+                }
+                prog.record(1, ts.bytes, 1, false, feed)
             }
-            total_size = std.u64.saturating_add(total_size, ts.bytes)
-            total_files = std.u64.saturating_add(total_files, ts.files)
-            total_dirs = std.u64.saturating_add(total_dirs, ts.dirs)
-            error_count = std.u64.saturating_add(error_count, ts.errors)
-            if !(ts.status is .Complete) { overall_status = .Partial }
-            entries.push(AnalyzeEntry {
-                name: cname,
-                path: cpath,
-                size: ts.bytes,
-                files: ts.files,
-                is_dir: true,
-                scan_status: ts.status.label(),
-            })
+            wave_start = wave_end
         }
+        if prog.cancelled { overall_status = .Partial }
     }
 
     entries.sort_by { a, b => b.size.cmp(a.size) }
@@ -767,7 +814,7 @@ pub fn analyze_path_cached(
         entries: trimmed_entries,
         large_files: trimmed_large,
     }
-    if use_cache {
+    if use_cache && !prog.cancelled {
         let _ = dir_reports.insert(norm.clone(), rep.clone())
         cache_put_dir(mut cache, norm, st.modified.ns, TreeStats {
             bytes: total_size,

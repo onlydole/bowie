@@ -227,7 +227,7 @@ priv fn parse_bool_text(s: str) -> Option<bool> {
 
 /// Enters raw mode + alternate screen if not already inside one, runs `dispatch_cli_inner`,
 /// and guarantees terminal restoration + cache persistence on every return path via `defer`.
-priv fn run_with_alt_raw(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+priv fn run_with_alt_raw(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Poll } fails { std.sys.IoError } {
     let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
     defer { let _ = std.os.into_raw(move stdin_fd) }
     let home_opt: Option<str> = (try resolve_home()).ok()
@@ -264,7 +264,7 @@ priv fn wants_interactive_tui(app: BowieCli) -> bool needs { std.sys.Stdio } {
 }
 
 /// Public entry point for dispatching a parsed `BowieCli` command.
-pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Poll } fails { std.sys.IoError } {
     if wants_interactive_tui(app) {
         return run_with_alt_raw(app)?
     }
@@ -281,7 +281,7 @@ priv fn dispatch_cli_inner(
     app: BowieCli,
     ui: UiContext,
     mut sess: SessionCache,
-) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Poll } fails { std.sys.IoError } {
     let color: bool = use_color(app.global.no_color)
     let in_tui: bool = ui is .InAltScreen
 
@@ -399,8 +399,21 @@ priv fn dispatch_cli_inner(
                             r.clone()
                         },
                         _ => {
-                            tui_draw_loading("bowie slim", "Inspecting Mach-O universal headers in /Applications...", color)?
-                            let fresh: SlimReport = scan_slim_cached(home, now_secs, !force_rescan, mut sess.disk)
+                            let slim_prog: LiveProgress = LiveProgress.start(
+                                ProgressSpec {
+                                    title: "bowie slim · inspecting apps",
+                                    badge_kind: "readonly",
+                                    badge_text: "READ-ONLY · 0 FILES MODIFIED",
+                                    counter_label: "Intel slices",
+                                    footer: "Esc / q cancel scan",
+                                    total: 0,
+                                    allow_cancel: true,
+                                },
+                                "Reading Mach-O headers in /Applications...",
+                                ropts,
+                            )
+                            let fresh: SlimReport = scan_slim_live(home, now_secs, !force_rescan, mut sess.disk, mut slim_prog)
+                            if slim_prog.cancelled { return 0u8 }
                             sess.slim_report = .Some(fresh.clone())
                             fresh
                         },
@@ -471,21 +484,50 @@ priv fn dispatch_cli_inner(
                             p.clone()
                         },
                         .None => {
-                            tui_draw_loading("bowie clean", "Scanning system, dev, AI & browser caches...", color)?
-                            let p: CleanPlan = scan_clean_cached(home, cat, ignore_list.view_of(), false, .Enabled { now_secs }, mut sess.disk)
+                            let cprog: LiveProgress = LiveProgress.start(
+                                ProgressSpec {
+                                    title: "bowie clean · scanning caches",
+                                    badge_kind: "readonly",
+                                    badge_text: "READ-ONLY · PREVIEW SCAN",
+                                    counter_label: "Reclaimable",
+                                    footer: "Esc / q cancel scan · nothing deleted until you confirm",
+                                    total: 0,
+                                    allow_cancel: true,
+                                },
+                                "Scanning system, dev, AI & browser caches...",
+                                ropts,
+                            )
+                            let p: CleanPlan = scan_clean_live(home, cat, ignore_list.view_of(), false, .Enabled { now_secs }, mut sess.disk, mut cprog)
+                            if cprog.cancelled { return 0u8 }
                             sess.clean_plan = .Some(p.clone())
                             p
                         },
                     }
                 } else {
-                    if in_tui && !dry_run && !force && !json {
-                        tui_draw_loading("bowie clean", "Rescanning system, dev, AI & browser caches...", color)?
-                    } else if is_tty && !json && !in_tui {
+                    let cprog: LiveProgress = if in_tui && !dry_run && !force && !json {
+                        LiveProgress.start(
+                            ProgressSpec {
+                                title: "bowie clean · rescanning caches",
+                                badge_kind: "readonly",
+                                badge_text: "READ-ONLY · LIVE RESCAN",
+                                counter_label: "Reclaimable",
+                                footer: "Esc / q cancel scan",
+                                total: 0,
+                                allow_cancel: true,
+                            },
+                            "Rescanning system, dev, AI & browser caches...",
+                            ropts,
+                        )
+                    } else {
+                        LiveProgress.silent()
+                    }
+                    if is_tty && !json && !in_tui {
                         scan_progress_start("Scanning ${cat.label()} targets", color)?
                     }
                     let cpol: CachePolicy = if force_rescan { .Disabled } else { .Enabled { now_secs } }
-                    let p: CleanPlan = scan_clean_cached(home, cat, ignore_list.view_of(), false, cpol, mut sess.disk)
+                    let p: CleanPlan = scan_clean_live(home, cat, ignore_list.view_of(), false, cpol, mut sess.disk, mut cprog)
                     if is_tty && !json && !in_tui { scan_progress_clear()? }
+                    if cprog.cancelled { return 0u8 }
                     if in_tui && (cat is .All) { sess.clean_plan = .Some(p.clone()) }
                     p
                 }
@@ -559,15 +601,30 @@ priv fn dispatch_cli_inner(
                     if !in_tui { write_out_str(dim(color, "Cancelled. No files were removed.\n"))? }
                     return 0u8
                 }
-                if in_tui && !dry_run {
-                    tui_draw_loading("bowie clean", "Clearing selected rebuildable caches...", color)?
+                let exec_prog: LiveProgress = if in_tui && !dry_run {
+                    LiveProgress.start(
+                        ProgressSpec {
+                            title: "bowie clean · clearing caches",
+                            badge_kind: "warn",
+                            badge_text: "EXECUTING · SAFETY VERIFIED",
+                            counter_label: "Freed",
+                            footer: "Verifying each path through 6 safety layers & logging to 0600 audit history...",
+                            total: 0,
+                            allow_cancel: false,
+                        },
+                        "Starting cleanup...",
+                        ropts,
+                    )
+                } else {
+                    LiveProgress.silent()
                 }
                 let logger: OpLogger = OpLogger.start(log_dir, "clean", OpLogMode { dry_run, enabled: oplog_on }, pid)
-                let rep: CleanReport = execute_clean(plan, home, ignore_list.view_of(), dry_run, trash_dir, mut logger)
+                let rep: CleanReport = execute_clean_live(plan, home, ignore_list.view_of(), dry_run, trash_dir, mut logger, mut exec_prog)
                 if !dry_run && rep.removed_count > 0 {
                     for r in rep.results {
                         if r.action == "REMOVED" { session_invalidate_path(mut sess, r.path) }
                     }
+                    session_record_activity(mut sess, rep.total_bytes_freed, rep.removed_count, "Cleaned ${format_bytes(rep.total_bytes_freed, binary)} caches")
                 }
                 if json {
                     emit_json<CleanReport>(rep, true)?
@@ -591,7 +648,7 @@ priv fn dispatch_cli_inner(
                     }
                     let badge_k: str = if rep.failed_count > 0 { "warn" } else { "done" }
                     let badge_t: str = if rep.failed_count > 0 { "COMPLETE WITH ERRORS" } else { "✓ CLEAN COMPLETE" }
-                    let _ = tui_result_screen(ResultScreen {
+                    let ract: ResultAction = tui_result_screen(ResultScreen {
                         title: "bowie clean · results",
                         badge_kind: badge_k,
                         badge_text: badge_t,
@@ -599,7 +656,18 @@ priv fn dispatch_cli_inner(
                         subtext: "Removed: ${rep.removed_count} · Skipped: ${rep.skipped_count} · Failed: ${rep.failed_count}",
                         footer_note: "Recorded to 0600 audit history (cache invalidated automatically).",
                         rows,
+                        show_history_jump: true,
                     }, color)?
+                    if ract is .History {
+                        let _ = dispatch_cli_inner(BowieCli {
+                            global: app.global,
+                            cmd: .History { limit: .Some(20), json: false },
+                        }, .InAltScreen, mut sess)?
+                    } else if ract is .Rescan {
+                        force_rescan = true
+                        sess.clean_plan = .None
+                        continue
+                    }
                 } else {
                     write_out_str(render_clean_report(rep, ropts))?
                     let sz: str = format_bytes(rep.total_bytes_freed, binary)
@@ -643,20 +711,49 @@ priv fn dispatch_cli_inner(
                             p.clone()
                         },
                         .None => {
-                            tui_draw_loading("bowie purge", "Scanning developer folders for stale build artifacts...", color)?
-                            let p: PurgePlan = scan_purge_cached(roots.view_of(), home, ignore_list.view_of(), min_days, cfg.max_scan_depth, true, mut sess.disk)
+                            let pprog: LiveProgress = LiveProgress.start(
+                                ProgressSpec {
+                                    title: "bowie purge · scanning projects",
+                                    badge_kind: "readonly",
+                                    badge_text: "READ-ONLY · ARTIFACT SCAN",
+                                    counter_label: "Artifacts",
+                                    footer: "Esc / q cancel scan · git-tracked & secret folders are auto-guarded",
+                                    total: 0,
+                                    allow_cancel: true,
+                                },
+                                "Scanning developer roots for stale build folders...",
+                                ropts,
+                            )
+                            let p: PurgePlan = scan_purge_live(roots.view_of(), home, ignore_list.view_of(), min_days, cfg.max_scan_depth, true, mut sess.disk, mut pprog)
+                            if pprog.cancelled { return 0u8 }
                             sess.purge_plan = .Some(p.clone())
                             p
                         },
                     }
                 } else {
-                    if in_tui && !dry_run && !force && !json {
-                        tui_draw_loading("bowie purge", "Rescanning developer folders from disk...", color)?
-                    } else if is_tty && !json && !in_tui {
+                    let pprog: LiveProgress = if in_tui && !dry_run && !force && !json {
+                        LiveProgress.start(
+                            ProgressSpec {
+                                title: "bowie purge · rescanning projects",
+                                badge_kind: "readonly",
+                                badge_text: "READ-ONLY · LIVE RESCAN",
+                                counter_label: "Artifacts",
+                                footer: "Esc / q cancel scan",
+                                total: 0,
+                                allow_cancel: true,
+                            },
+                            "Rescanning developer folders from disk...",
+                            ropts,
+                        )
+                    } else {
+                        LiveProgress.silent()
+                    }
+                    if is_tty && !json && !in_tui {
                         scan_progress_start("Scanning project build artifacts", color)?
                     }
-                    let p: PurgePlan = scan_purge_cached(roots.view_of(), home, ignore_list.view_of(), min_days, cfg.max_scan_depth, !force_rescan, mut sess.disk)
+                    let p: PurgePlan = scan_purge_live(roots.view_of(), home, ignore_list.view_of(), min_days, cfg.max_scan_depth, !force_rescan, mut sess.disk, mut pprog)
                     if is_tty && !json && !in_tui { scan_progress_clear()? }
+                    if pprog.cancelled { return 0u8 }
                     if in_tui && (path is .None) { sess.purge_plan = .Some(p.clone()) }
                     p
                 }
@@ -731,15 +828,30 @@ priv fn dispatch_cli_inner(
                     if !in_tui { write_out_str(dim(color, "Cancelled. No artifacts were removed.\n"))? }
                     return 0u8
                 }
-                if in_tui && !dry_run {
-                    tui_draw_loading("bowie purge", "Removing selected build artifacts...", color)?
+                let pexec: LiveProgress = if in_tui && !dry_run {
+                    LiveProgress.start(
+                        ProgressSpec {
+                            title: "bowie purge · removing artifacts",
+                            badge_kind: "warn",
+                            badge_text: "EXECUTING · LIVE GUARDS",
+                            counter_label: "Freed",
+                            footer: "Re-verifying git-tracked files, keypairs & FileId before every removal...",
+                            total: 0,
+                            allow_cancel: false,
+                        },
+                        "Starting artifact purge...",
+                        ropts,
+                    )
+                } else {
+                    LiveProgress.silent()
                 }
                 let logger: OpLogger = OpLogger.start(log_dir, "purge", OpLogMode { dry_run, enabled: oplog_on }, pid)
-                let rep: PurgeReport = execute_purge(plan, home, ignore_list.view_of(), dry_run, trash_dir, mut logger)
+                let rep: PurgeReport = execute_purge_live(plan, home, ignore_list.view_of(), dry_run, trash_dir, mut logger, mut pexec)
                 if !dry_run && rep.removed_count > 0 {
                     for r in rep.results {
                         if r.action == "REMOVED" { session_invalidate_path(mut sess, r.path) }
                     }
+                    session_record_activity(mut sess, rep.total_bytes_freed, rep.removed_count, "Purged ${format_bytes(rep.total_bytes_freed, binary)} build artifacts")
                 }
                 if json {
                     emit_json<PurgeReport>(rep, true)?
@@ -756,7 +868,7 @@ priv fn dispatch_cli_inner(
                             detail: "${r.action} · ${shorten_home(r.path, home)}",
                         })
                     }
-                    let _ = tui_result_screen(ResultScreen {
+                    let ract: ResultAction = tui_result_screen(ResultScreen {
                         title: "bowie purge · results",
                         badge_kind: if rep.failed_count > 0 { "warn" } else { "done" },
                         badge_text: if rep.failed_count > 0 { "COMPLETE WITH ERRORS" } else { "✓ PURGE COMPLETE" },
@@ -764,7 +876,18 @@ priv fn dispatch_cli_inner(
                         subtext: "Removed: ${rep.removed_count} · Skipped: ${rep.skipped_count} · Guarded: ${plan.guarded.len()} · Failed: ${rep.failed_count}",
                         footer_note: "Recorded to 0600 audit history (cache invalidated automatically).",
                         rows,
+                        show_history_jump: true,
                     }, color)?
+                    if ract is .History {
+                        let _ = dispatch_cli_inner(BowieCli {
+                            global: app.global,
+                            cmd: .History { limit: .Some(20), json: false },
+                        }, .InAltScreen, mut sess)?
+                    } else if ract is .Rescan {
+                        force_rescan = true
+                        sess.purge_plan = .None
+                        continue
+                    }
                 } else {
                     if dry_run { write_out_str(render_purge_plan(plan, home, ropts))? }
                     let sz: str = format_bytes(rep.total_bytes_freed, binary)
@@ -814,10 +937,25 @@ priv fn dispatch_cli_inner(
             if rep.scan_status == "unavailable" { 1u8 } else { 0u8 }
         },
         .Installer { path, permanent, dry_run, force, json } => {
-            if in_tui && !dry_run && !force && !json {
-                tui_draw_loading("bowie installer", "Scanning Downloads, Desktop & caches for leftover installers...", color)?
+            let iprog: LiveProgress = if in_tui && !dry_run && !force && !json {
+                LiveProgress.start(
+                    ProgressSpec {
+                        title: "bowie installer · scanning",
+                        badge_kind: "readonly",
+                        badge_text: "READ-ONLY · INSTALLER SCAN",
+                        counter_label: "Found",
+                        footer: "Esc / q cancel scan",
+                        total: 0,
+                        allow_cancel: true,
+                    },
+                    "Scanning Downloads, Desktop & caches...",
+                    ropts,
+                )
+            } else {
+                LiveProgress.silent()
             }
-            let plan: InstallerPlan = scan_installers(home, path, ignore_list.view_of())
+            let plan: InstallerPlan = scan_installers_live(home, path, ignore_list.view_of(), mut iprog)
+            if iprog.cancelled { return 0u8 }
             if plan.candidates.is_empty() {
                 if json {
                     emit_json<InstallerReport>(InstallerReport {
@@ -881,12 +1019,29 @@ priv fn dispatch_cli_inner(
                 if !in_tui { write_out_str(dim(color, "Cancelled. No installers were removed.\n"))? }
                 return 0u8
             }
-            if in_tui && !dry_run {
-                tui_draw_loading("bowie installer", "Moving selected installers to Trash...", color)?
+            let iexec: LiveProgress = if in_tui && !dry_run {
+                LiveProgress.start(
+                    ProgressSpec {
+                        title: "bowie installer · cleaning",
+                        badge_kind: "warn",
+                        badge_text: if permanent { "REMOVING" } else { "MOVING TO TRASH" },
+                        counter_label: "Cleaned",
+                        footer: "Verifying FileId before moving each package...",
+                        total: 0,
+                        allow_cancel: false,
+                    },
+                    "Processing selected installers...",
+                    ropts,
+                )
+            } else {
+                LiveProgress.silent()
             }
             let imode: bowie.safety.DeleteMode = if dry_run { .DryRun } else if permanent { .Permanent } else { .Trash }
             let logger: OpLogger = OpLogger.start(log_dir, "installer", OpLogMode { dry_run, enabled: oplog_on }, pid)
-            let rep: InstallerReport = execute_installers(plan, ignore_list.view_of(), imode, trash_dir, mut logger)
+            let rep: InstallerReport = execute_installers_live(plan, ignore_list.view_of(), imode, trash_dir, mut logger, mut iexec)
+            if !dry_run && rep.removed_count > 0 {
+                session_record_activity(mut sess, rep.total_bytes_freed, rep.removed_count, "Cleaned ${rep.removed_count} installer(s)")
+            }
             if json {
                 emit_json<InstallerReport>(rep, true)?
             } else if in_tui {
@@ -904,7 +1059,7 @@ priv fn dispatch_cli_inner(
                     })
                 }
                 let verb: str = if permanent { "Removed" } else { "Moved to Trash" }
-                let _ = tui_result_screen(ResultScreen {
+                let ract: ResultAction = tui_result_screen(ResultScreen {
                     title: "bowie installer · results",
                     badge_kind: if rep.failed_count > 0 { "warn" } else { "done" },
                     badge_text: if rep.failed_count > 0 { "COMPLETE WITH ERRORS" } else { "✓ COMPLETE" },
@@ -912,7 +1067,14 @@ priv fn dispatch_cli_inner(
                     subtext: "Processed: ${rep.removed_count} · Skipped: ${rep.skipped_count} · Failed: ${rep.failed_count}",
                     footer_note: if permanent { "Permanently removed and logged." } else { "Recoverable from Trash · Recorded to 0600 audit history." },
                     rows,
+                    show_history_jump: true,
                 }, color)?
+                if ract is .History {
+                    let _ = dispatch_cli_inner(BowieCli {
+                        global: app.global,
+                        cmd: .History { limit: .Some(20), json: false },
+                    }, .InAltScreen, mut sess)?
+                }
             } else {
                 if dry_run { write_out_str(render_installer_plan(plan, ropts))? }
                 let sz: str = format_bytes(rep.total_bytes_freed, binary)
@@ -966,12 +1128,27 @@ priv fn dispatch_cli_inner(
                 }, items.view_of(), mut sel, ropts)?
                 if !(act is .Proceed) { return 0u8 }
 
-                tui_draw_loading("bowie optimize", "Running selected OS cache refreshes...", color)?
+                let oprog: LiveProgress = LiveProgress.start(
+                    ProgressSpec {
+                        title: "bowie optimize · refreshing",
+                        badge_kind: "warn",
+                        badge_text: "RUNNING SAFE REFRESHES",
+                        counter_label: "Tasks",
+                        footer: "Bounded OS cache refreshes only — zero user files touched.",
+                        total: 0,
+                        allow_cancel: false,
+                    },
+                    "Starting OS cache refreshes...",
+                    ropts,
+                )
                 let chosen: OptimizeTarget = if sel[0] && sel[1] { .All }
                     else if sel[0] { .Dns }
                     else { .Caches }
                 let logger: OpLogger = OpLogger.start(log_dir, "optimize", OpLogMode { dry_run: false, enabled: oplog_on }, pid)
-                let rep: OptimizeReport = run_optimize(chosen, OptimizeOptions { dry_run: false, confirm_snapshots }, mut logger)
+                let rep: OptimizeReport = run_optimize_live(chosen, OptimizeOptions { dry_run: false, confirm_snapshots }, mut logger, mut oprog)
+                if rep.applied > 0 {
+                    session_record_activity(mut sess, 0, rep.applied, "Refreshed ${rep.applied} OS cache(s)")
+                }
                 let rows: Vec<ResultRow> = []
                 for r in rep.results {
                     let ic: str = if r.status == "applied" { green(color, "✓") }
@@ -984,7 +1161,7 @@ priv fn dispatch_cli_inner(
                         detail: r.detail.clone(),
                     })
                 }
-                let _ = tui_result_screen(ResultScreen {
+                let ract: ResultAction = tui_result_screen(ResultScreen {
                     title: "bowie optimize · results",
                     badge_kind: "done",
                     badge_text: "✓ OPTIMIZE COMPLETE",
@@ -992,7 +1169,14 @@ priv fn dispatch_cli_inner(
                     subtext: "No user files or Time Machine snapshots were touched.",
                     footer_note: "Recorded to 0600 audit history.",
                     rows,
+                    show_history_jump: true,
                 }, color)?
+                if ract is .History {
+                    let _ = dispatch_cli_inner(BowieCli {
+                        global: app.global,
+                        cmd: .History { limit: .Some(20), json: false },
+                    }, .InAltScreen, mut sess)?
+                }
                 return 0u8
             }
             let logger: OpLogger = OpLogger.start(log_dir, "optimize", OpLogMode { dry_run, enabled: oplog_on }, pid)
@@ -1016,9 +1200,22 @@ priv fn dispatch_cli_inner(
                             a.clone()
                         },
                         _ => {
-                            tui_draw_loading("bowie uninstall", "Discovering installed applications & bundle sizes (cached by mtime)...", color)?
+                            let uprog: LiveProgress = LiveProgress.start(
+                                ProgressSpec {
+                                    title: "bowie uninstall · discovering apps",
+                                    badge_kind: "readonly",
+                                    badge_text: "READ-ONLY · APP DISCOVERY",
+                                    counter_label: "Total size",
+                                    footer: "Esc / q cancel scan · mtime-cached for instant future opens",
+                                    total: 0,
+                                    allow_cancel: true,
+                                },
+                                "Scanning /Applications and ~/Applications...",
+                                ropts,
+                            )
                             let upol: CachePolicy = if force_rescan { .Disabled } else { .Enabled { now_secs } }
-                            let fresh: Vec<InstalledApp> = discover_installed_apps_cached(home, ignore_list.view_of(), true, upol, mut sess.disk)
+                            let fresh: Vec<InstalledApp> = discover_installed_apps_live(home, ignore_list.view_of(), true, upol, mut sess.disk, mut uprog)
+                            if uprog.cancelled { return 0u8 }
                             sess.installed_apps = .Some(fresh.clone())
                             fresh
                         },
@@ -1066,13 +1263,26 @@ priv fn dispatch_cli_inner(
                     }, color)?
                     if !ok { continue }
 
-                    tui_draw_loading("bowie uninstall", "Moving ${plan.app.name} to Trash...", color)?
+                    let uexec: LiveProgress = LiveProgress.start(
+                        ProgressSpec {
+                            title: "bowie uninstall · ${plan.app.name}",
+                            badge_kind: "warn",
+                            badge_text: if permanent { "REMOVING" } else { "MOVING TO TRASH" },
+                            counter_label: "Reclaimed",
+                            footer: "Stops immediately if bundle removal fails so app data stays intact.",
+                            total: 0,
+                            allow_cancel: false,
+                        },
+                        "Moving ${plan.app.name}...",
+                        ropts,
+                    )
                     let app_path_inv: str = plan.app.path.clone()
                     let logger: OpLogger = OpLogger.start(log_dir, "uninstall", OpLogMode { dry_run: false, enabled: oplog_on }, pid)
                     let umode: bowie.safety.DeleteMode = if permanent { .Permanent } else { .Trash }
-                    let rep: UninstallReport = execute_uninstall(plan, ignore_list.view_of(), umode, trash_dir, mut logger)
+                    let rep: UninstallReport = execute_uninstall_live(plan, ignore_list.view_of(), umode, trash_dir, mut logger, mut uexec)
                     if rep.removed_count > 0 {
                         session_invalidate_path(mut sess, app_path_inv)
+                        session_record_activity(mut sess, rep.total_bytes_freed, rep.removed_count, "Uninstalled ${rep.app_name}")
                     }
                     let rows: Vec<ResultRow> = []
                     for r in rep.results {
@@ -1087,7 +1297,7 @@ priv fn dispatch_cli_inner(
                             detail: if r.reason.is_empty() { r.path.clone() } else { "${r.reason} · ${r.path}" },
                         })
                     }
-                    let _ = tui_result_screen(ResultScreen {
+                    let ract: ResultAction = tui_result_screen(ResultScreen {
                         title: "bowie uninstall · results",
                         badge_kind: if rep.failed_count > 0 || rep.removed_count == 0 { "warn" } else { "done" },
                         badge_text: if rep.failed_count > 0 || rep.removed_count == 0 { "INCOMPLETE" } else { "✓ UNINSTALLED" },
@@ -1095,7 +1305,14 @@ priv fn dispatch_cli_inner(
                         subtext: "Processed: ${rep.removed_count} · Skipped: ${rep.skipped_count} · Failed: ${rep.failed_count}",
                         footer_note: if permanent { "Permanently removed and logged." } else { "Recoverable from Trash · Recorded to 0600 audit history." },
                         rows,
+                        show_history_jump: true,
                     }, color)?
+                    if ract is .History {
+                        let _ = dispatch_cli_inner(BowieCli {
+                            global: app.global,
+                            cmd: .History { limit: .Some(20), json: false },
+                        }, .InAltScreen, mut sess)?
+                    }
                     return if rep.failed_count > 0 { 1u8 } else { 0u8 }
                 }
             }
@@ -1359,7 +1576,7 @@ priv fn dispatch_cli_inner(
 
 /// Interactive full-screen raw-mode TUI home session when `bowie` is invoked with no subcommand.
 /// Enters alternate screen + raw mode ONCE and glides seamlessly between screens.
-priv fn run_interactive_menu(global: GlobalFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+priv fn run_interactive_menu(global: GlobalFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Poll } fails { std.sys.IoError } {
     let color: bool = use_color(global.no_color)
     let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
     defer { let _ = std.os.into_raw(move stdin_fd) }
@@ -1383,8 +1600,9 @@ priv fn run_interactive_menu(global: GlobalFlags) -> u8 needs { std.sys.Fs, std.
     defer save_scan_cache(mut sess.disk)
 
     let cursor: u64 = 0
+    let home_ropts: RenderOpts = RenderOpts { binary: global.binary, color }
     loop {
-        let Some(cmd_name) = tui_home_menu(VERSION_TRIPLE, color, mut cursor)? else {
+        let Some(cmd_name) = tui_home_menu(VERSION_TRIPLE, home_ropts, sess, mut cursor)? else {
             return 0u8
         }
         let args: Vec<str> = []
@@ -1409,7 +1627,7 @@ priv fn only_global_flags(args: [str]) -> Option<GlobalFlags> {
     .Some(g)
 }
 
-pub fn run_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+pub fn run_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Poll } fails { std.sys.IoError } {
     if only_global_flags(args) is .Some(g) {
         if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) {
             return run_interactive_menu(g)?
@@ -1440,6 +1658,7 @@ pub fn main() -> u8 {
         std.sys.Tty.Live,
         std.sys.Clock.Live,
         std.sys.SystemProcess,
+        std.sys.Poll.Live,
     } {
         let args: Vec<str> = std.os.args()
         try {

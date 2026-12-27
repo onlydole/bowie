@@ -86,7 +86,7 @@ test "config and ignore list expand ~ and $HOME, reject invalid entries, and hon
 }
 
 test "clean engine is disjoint on nested macOS targets, protects own log_dir, and skips symlink containers" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess, std.sys.Tty.Live, std.sys.Poll.Test } {
         let home: str = "/Users/alice"
         let cfg_dir: str = "/Users/alice/.config/bowie"
         let log_dir: str = "/Users/alice/Library/Logs/bowie"
@@ -136,7 +136,7 @@ test "clean engine is disjoint on nested macOS targets, protects own log_dir, an
 }
 
 test "macOS /tmp -> /private/tmp symlinked HOME preserves ignored child and avoids nested double-count" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess, std.sys.Tty.Live, std.sys.Poll.Test } {
         std.sys.Fs.make_dir_all("/private/tmp/fixture-home/Library/Caches/Homebrew")?
         std.sys.Fs.make_dir_all("/private/tmp/fixture-home/Library/Caches/com.example.foo")?
         std.sys.Fs.make_dir_all("/private/tmp/fixture-home/Library/Caches/Google/Chrome/Default")?
@@ -174,7 +174,7 @@ test "macOS /tmp -> /private/tmp symlinked HOME preserves ignored child and avoi
 }
 
 test "purge engine enforces guards, skips dot dirs, protects cloud paths, and respects age threshold" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess, std.sys.Tty.Live, std.sys.Poll.Test } {
         let home: str = "/Users/alice"
         // Safe project artifact
         std.sys.Fs.make_dir_all("/Users/alice/Projects/web/node_modules")?
@@ -217,7 +217,7 @@ test "purge engine enforces guards, skips dot dirs, protects cloud paths, and re
 }
 
 test "analyze engine resolves symlinked roots, deduplicates hardlinks, and exports JSON" {
-    provide { std.sys.MemFs, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess, std.sys.Tty.Live, std.sys.Poll.Test } {
         std.sys.Fs.make_dir_all("/private/tmp/data/big")?
         std.sys.Fs.make_dir_all("/private/tmp/data/small")?
         std.sys.write_text("/private/tmp/data/big/one.bin", "01234567890123456789")?
@@ -239,7 +239,7 @@ test "analyze engine resolves symlinked roots, deduplicates hardlinks, and expor
 }
 
 test "installer engine skips .AppImage and symlinks, leaves .iso unchecked, and routes to Trash" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess, std.sys.Tty.Live, std.sys.Poll.Test } {
         let home: str = "/Users/alice"
         std.sys.Fs.make_dir_all("/Users/alice/Downloads")?
         std.sys.write_text("/Users/alice/Downloads/App-1.0.dmg", "dmg-payload")?
@@ -333,7 +333,7 @@ test "slim Mach-O universal binary header parser extracts exact x86_64 and arm64
 }
 
 test "ScanCache persists mtime-validated dir sizes, memoizes analyze subtrees, and invalidates on mutation" {
-    provide { std.sys.MemFs, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess, std.sys.Tty.Live, std.sys.Poll.Test } {
         std.sys.Fs.make_dir_all("/Users/alice/Projects/app/node_modules")?
         std.sys.write_text("/Users/alice/Projects/app/node_modules/a.js", "0123456789")?
         std.sys.Fs.make_dir_all("/Users/alice/.cache/bowie")?
@@ -376,7 +376,7 @@ test "ScanCache persists mtime-validated dir sizes, memoizes analyze subtrees, a
 }
 
 test "uninstall engine rejects dot bundle ID, aborts on failed bundle removal, and trashes safe apps" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess, std.sys.Tty.Live, std.sys.Poll.Test } {
         let home: str = "/Users/alice"
         // Malicious app with `.` as bundle ID MUST be refused (never wipes ~/Library/Caches)!
         std.sys.Fs.make_dir_all("/Applications/Evil.app/Contents")?
@@ -433,7 +433,7 @@ test "uninstall engine rejects dot bundle ID, aborts on failed bundle removal, a
 }
 
 test "optimize refuses purgeable snapshot thinning without --confirm-snapshots" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess, std.sys.Tty.Live, std.sys.Poll.Test } {
         let logger: OpLogger = OpLogger.start("/Users/alice/logs", "optimize", OpLogMode { dry_run: true, enabled: true }, 5u32)
         let rep: OptimizeReport = run_optimize(.All, OptimizeOptions { dry_run: true, confirm_snapshots: false }, mut logger)
         assert rep.results.len() == 2
