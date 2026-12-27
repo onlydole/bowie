@@ -702,11 +702,11 @@ pub fn run_interactive_analyze(
         tui_draw_loading("bowie analyze", "Scanning ${shorten_home(current, home)} (caching subtrees)...", color)?
     }
     let t0: u64 = std.sys.Clock.now()
-    let rep: AnalyzeReport = analyze_path_cached(current, ignore_list, top_n, 10_000_000, now_s, true, mut sess.analyze_reports, mut sess.disk)
+    let rep: AnalyzeReport = analyze_path_cached(current, ignore_list, top_n, 10_000_000, AnalyzeOpts { now_secs: now_s, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk)
     let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000
     let cursor: u64 = 0
     let scroll: u64 = 0
-    let toast: str = if elapsed_ms < 25 { green(color, "⚡ instant (${elapsed_ms} ms from cache)") } else { dim(color, "scanned in ${elapsed_ms} ms · subtrees cached for instant browsing") }
+    let toast: str = if elapsed_ms < 25 { green(color, "» instant (${elapsed_ms} ms from cache)") } else { dim(color, "scanned in ${elapsed_ms} ms · subtrees cached for instant browsing") }
 
     loop {
         let (w, term_rows) = tui_term_size()
@@ -789,9 +789,9 @@ pub fn run_interactive_analyze(
                         tui_draw_loading("bowie analyze", "Scanning ${shorten_home(current, home)}...", color)?
                     }
                     let t1: u64 = std.sys.Clock.now()
-                    rep = analyze_path_cached(current, ignore_list, top_n, 10_000_000, ns, true, mut sess.analyze_reports, mut sess.disk)
+                    rep = analyze_path_cached(current, ignore_list, top_n, 10_000_000, AnalyzeOpts { now_secs: ns, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk)
                     let ms1: u64 = (std.sys.Clock.now() - t1) / 1_000_000
-                    if ms1 < 25 { toast = green(color, "⚡ cached (${ms1} ms)") }
+                    if ms1 < 25 { toast = green(color, "» cached (${ms1} ms)") }
                     cursor = 0
                     scroll = 0
                 } else {
@@ -807,9 +807,9 @@ pub fn run_interactive_analyze(
                         tui_draw_loading("bowie analyze", "Scanning ${shorten_home(current, home)}...", color)?
                     }
                     let t1: u64 = std.sys.Clock.now()
-                    rep = analyze_path_cached(current, ignore_list, top_n, 10_000_000, ns, true, mut sess.analyze_reports, mut sess.disk)
+                    rep = analyze_path_cached(current, ignore_list, top_n, 10_000_000, AnalyzeOpts { now_secs: ns, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk)
                     let ms1: u64 = (std.sys.Clock.now() - t1) / 1_000_000
-                    if ms1 < 25 { toast = green(color, "⚡ cached (${ms1} ms)") }
+                    if ms1 < 25 { toast = green(color, "» cached (${ms1} ms)") }
                     cursor = 0
                     scroll = 0
                 }
@@ -819,7 +819,7 @@ pub fn run_interactive_analyze(
                 let ns: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
                 tui_draw_loading("bowie analyze", "Rescanning ${shorten_home(current, home)} from disk...", color)?
                 let t1: u64 = std.sys.Clock.now()
-                rep = analyze_path_cached(current, ignore_list, top_n, 10_000_000, ns, true, mut sess.analyze_reports, mut sess.disk)
+                rep = analyze_path_cached(current, ignore_list, top_n, 10_000_000, AnalyzeOpts { now_secs: ns, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk)
                 let ms1: u64 = (std.sys.Clock.now() - t1) / 1_000_000
                 toast = dim(color, "Rescanned in ${ms1} ms")
             },
@@ -864,7 +864,7 @@ pub fn run_interactive_analyze(
                                     session_invalidate_path(mut sess, target.path)
                                     let ns: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
                                     tui_draw_loading("bowie analyze", "Refreshing ${shorten_home(current, home)}...", color)?
-                                    rep = analyze_path_cached(current, ignore_list, top_n, 10_000_000, ns, true, mut sess.analyze_reports, mut sess.disk)
+                                    rep = analyze_path_cached(current, ignore_list, top_n, 10_000_000, AnalyzeOpts { now_secs: ns, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk)
                                     toast = green(color, "✓ Moved '${sanitize_terminal_text(target.name)}' to Trash")
                                 },
                                 .Err(e) => {

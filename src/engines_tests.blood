@@ -217,7 +217,7 @@ test "purge engine enforces guards, skips dot dirs, protects cloud paths, and re
 }
 
 test "analyze engine resolves symlinked roots, deduplicates hardlinks, and exports JSON" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
         std.sys.Fs.make_dir_all("/private/tmp/data/big")?
         std.sys.Fs.make_dir_all("/private/tmp/data/small")?
         std.sys.write_text("/private/tmp/data/big/one.bin", "01234567890123456789")?
@@ -333,25 +333,40 @@ test "slim Mach-O universal binary header parser extracts exact x86_64 and arm64
 }
 
 test "ScanCache persists mtime-validated dir sizes, memoizes analyze subtrees, and invalidates on mutation" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
         std.sys.Fs.make_dir_all("/Users/alice/Projects/app/node_modules")?
         std.sys.write_text("/Users/alice/Projects/app/node_modules/a.js", "0123456789")?
         std.sys.Fs.make_dir_all("/Users/alice/.cache/bowie")?
 
         let cache: ScanCache = load_scan_cache("/Users/alice/.cache/bowie")
         let dir_reports: Map<str, AnalyzeReport> = Map.new()
-        let rep1: AnalyzeReport = analyze_path_cached("/Users/alice", [], 30, 0, 1000, true, mut dir_reports, mut cache)
+        let rep1: AnalyzeReport = analyze_path_cached(
+            "/Users/alice",
+            [],
+            30,
+            0,
+            AnalyzeOpts { now_secs: 1000, use_cache: true, use_native_du: false },
+            mut dir_reports,
+            mut cache,
+        )
         assert rep1.total_size == 10
         // Child report for /Users/alice/Projects MUST already be memoized in dir_reports!
         assert dir_reports.contains_str("/Users/alice/Projects")
+        cache_put_purge_guard(mut cache, "/Users/alice/Projects/app/dist", 42i64, "contains git-tracked files", 1000)
         save_scan_cache(mut cache)
 
-        // Reloading from disk hits the cached dir entry without re-walking!
+        // Reloading from disk hits cached dir & purge-guard entries without re-walking!
         let cache2: ScanCache = load_scan_cache("/Users/alice/.cache/bowie")
         let st: std.sys.Stat = std.sys.Fs.stat("/Users/alice/Projects")?
         let hit: Option<TreeStats> = cache_lookup_dir(mut cache2, "/Users/alice/Projects", st.modified.ns, 1005, DIR_CACHE_TTL_ANALYZE_SECS)
         assert hit is .Some(_)
-        assert cache2.hits == 1
+        let ghit: Option<str> = cache_lookup_purge_guard(mut cache2, "/Users/alice/Projects/app/dist", 42i64, 1005)
+        assert ghit == .Some("contains git-tracked files")
+        assert cache2.hits == 2
+
+        // `parse_du_kb` handles BSD & GNU `du -skPx` output cleanly.
+        assert parse_du_kb("4096\t/Users/alice/Library\n") == .Some(4096)
+        assert parse_du_kb("  128 /tmp/foo") == .Some(128)
 
         // Invalidating a nested path clears target, descendants, AND ancestors!
         cache_invalidate_path(mut cache2, "/Users/alice/Projects/app/node_modules")

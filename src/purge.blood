@@ -153,6 +153,24 @@ pub fn is_project_root(dir: str) -> bool needs { std.sys.Fs } {
     false
 }
 
+/// Collects `(path, mtime_ns)` for immediate non-dot subdirectories of `root` for cache validation.
+priv fn collect_root_child_mtimes(root: str) -> Vec<PathMtime> needs { std.sys.Fs } {
+    let out: Vec<PathMtime> = []
+    let entries: Vec<std.sys.DirEntry> = (try std.sys.Fs.list(root)).ok() ?? []
+    for e in entries {
+        if !(e.kind is .Dir) { continue }
+        if e.name.starts_with(".") || e.name == "Library" || e.name.ends_with(".app") { continue }
+        let p: str = std.path.join(root, e.name)
+        let mt: i64 = match (try std.sys.Fs.stat(p)).ok() {
+            .Some(st) => st.modified.ns,
+            .None => 0,
+        }
+        out.push(PathMtime { path: p, mtime_ns: mt })
+    }
+    out.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
 /// Walks up from `dir` to locate the enclosing `.git` repository root, if any.
 priv fn find_git_repo_root(dir: str) -> Option<str> needs { std.sys.Fs } {
     let cur: str = bowie.safety.normalize_lexical_path(dir)
@@ -333,124 +351,185 @@ pub fn scan_purge_cached(
 
     for i in 0..roots.len() {
         let root: str = bowie.safety.normalize_lexical_path(roots[i])
-        let exists: bool = (try std.sys.Fs.exists(root)).ok() ?? false
-        if !exists { continue }
+        let rst_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(root)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let Some(rst) = rst_opt else { continue }
+        if !(rst.kind is .Dir) { continue }
         active_roots.push(root.clone())
 
-        let stack_p: Vec<str> = [root.clone()]
-        let stack_d: Vec<u64> = [0]
-        while !stack_p.is_empty() {
-            let idx: u64 = stack_p.len() - 1
-            let cur: str = stack_p[idx].clone()
-            let depth: u64 = stack_d[idx]
-            stack_p.truncate(idx)
-            stack_d.truncate(idx)
+        // Fast path: check mtime-validated project-root artifact index!
+        // Validates root mtime AND every immediate project directory's mtime (~1 ms total).
+        let child_mtimes: Vec<PathMtime> = if use_cache { collect_root_child_mtimes(root) } else { [] }
+        let cached_artifacts_opt: Option<Vec<str>> = if use_cache {
+            cache_lookup_purge_root(mut cache, root, rst.modified.ns, eff_depth, child_mtimes.view_of(), now_secs)
+        } else {
+            .None
+        }
 
-            if is_ignored(cur, ignore_list) { continue }
-            let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(cur)? } catch {
-                std.sys.IoError { .. } => continue,
+        let artifact_paths: Vec<str> = []
+        match cached_artifacts_opt {
+            .Some(hit_paths) => {
+                artifact_paths = hit_paths
+            },
+            .None => {
+                let stack_p: Vec<str> = [root.clone()]
+                let stack_d: Vec<u64> = [0]
+                while !stack_p.is_empty() {
+                    let idx: u64 = stack_p.len() - 1
+                    let cur: str = stack_p[idx].clone()
+                    let depth: u64 = stack_d[idx]
+                    stack_p.truncate(idx)
+                    stack_d.truncate(idx)
+
+                    if compiled_ignore_matches(ci, cur) { continue }
+                    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(cur)? } catch {
+                        std.sys.IoError { .. } => continue,
+                    }
+
+                    for e in entries {
+                        if !(e.kind is .Dir) { continue }
+                        let child: str = std.path.join(cur, e.name)
+                        if compiled_ignore_matches(ci, child) { continue }
+
+                        if is_purge_artifact_name(e.name) {
+                            artifact_paths.push(child)
+                            continue
+                        }
+
+                        // Never descend into hidden dot dirs (e.g. ~/.vscode, ~/.git, ~/.cargo),
+                        // macOS Library, or .app application bundles!
+                        if e.name.starts_with(".") || e.name == "Library" || e.name.ends_with(".app") {
+                            continue
+                        }
+                        if depth + 1 < eff_depth {
+                            stack_p.push(child)
+                            stack_d.push(depth + 1)
+                        }
+                    }
+                }
+                if use_cache {
+                    cache_put_purge_root(
+                        mut cache,
+                        root,
+                        rst.modified.ns,
+                        eff_depth,
+                        child_mtimes,
+                        artifact_paths,
+                        now_secs,
+                    )
+                }
+            },
+        }
+
+        // Evaluate every discovered artifact using cached guard verdicts & cached sizes.
+        for j in 0..artifact_paths.len() {
+            let child: str = artifact_paths[j].clone()
+            if compiled_ignore_matches(ci, child) { continue }
+            let cst_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(child)?) } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            let Some(st) = cst_opt else { continue }
+            if !(st.kind is .Dir) { continue }
+
+            let resolved_child: str = (try std.sys.Fs.resolve(child)).ok() ?? child.clone()
+            let cloud: bool = is_cloud_synced_path(child, home) || is_cloud_synced_path(resolved_child, home)
+            if cloud {
+                guarded.push(PurgeGuardedItem {
+                    path: child,
+                    reason: "cloud-synced directory is protected from purge",
+                })
+                continue
             }
 
-            let cur_is_project: bool = is_project_root(cur)
-            for e in entries {
-                if !(e.kind is .Dir) { continue }
-                let child: str = std.path.join(cur, e.name)
-                if compiled_ignore_matches(ci, child) { continue }
+            let dev_v: u64 = st.dev
+            let ino_v: u64 = st.inode
+            let ino_hi_v: u64 = st.inode_hi
+            let child_mtime: i64 = st.modified.ns
 
-                if is_purge_artifact_name(e.name) {
-                    if !cur_is_project {
-                        guarded.push(PurgeGuardedItem {
-                            path: child,
-                            reason: "parent directory has no project indicator",
-                        })
-                        continue
-                    }
-                    let resolved_child: str = (try std.sys.Fs.resolve(child)).ok() ?? child.clone()
-                    let cloud: bool = is_cloud_synced_path(child, home) || is_cloud_synced_path(resolved_child, home)
-                    if cloud {
-                        guarded.push(PurgeGuardedItem {
-                            path: child,
-                            reason: "cloud-synced directory is protected from purge",
-                        })
-                        continue
-                    }
-                    let cst_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(child)?) } catch {
-                        std.sys.IoError { .. } => .None,
-                    }
-                    let (dev_v, ino_v, ino_hi_v, child_mtime): (u64, u64, u64, i64) = match cst_opt {
-                        .Some(st) => (st.dev, st.inode, st.inode_hi, st.modified.ns),
-                        .None => (0, 0, 0, 0),
-                    }
-                    // Fast path: only previously verified UNGUARDED artifacts are stored in ScanCache,
-                    // so a valid mtime hit skips re-walking huge trees during scan (`execute_purge`
-                    // STILL re-runs all live guards right before deleting!).
-                    let cached_stats: Option<TreeStats> = if use_cache && child_mtime != 0 {
-                        cache_lookup_dir(mut cache, child, child_mtime, now_secs, DIR_CACHE_TTL_PURGE_SECS)
-                    } else {
-                        .None
-                    }
-                    let stats: TreeStats = match cached_stats {
-                        .Some(hit) => hit,
-                        .None => {
-                            if check_purge_artifact_guard(child) is .Some(guard_reason) {
-                                guarded.push(PurgeGuardedItem {
-                                    path: child,
-                                    reason: guard_reason,
-                                })
-                                continue
-                            }
-                            let measured: TreeStats = measure_tree_cached(
-                                child,
-                                ignore_list,
-                                [],
-                                MeasureOpts {
-                                    use_cache,
-                                    now_secs,
-                                    ttl_secs: DIR_CACHE_TTL_PURGE_SECS,
-                                },
-                                mut cache,
-                            )
-                            if use_cache && child_mtime != 0 {
-                                cache_put_dir(mut cache, child, child_mtime, measured, now_secs)
-                            }
-                            measured
-                        },
-                    }
-                    let age_days: u64 = compute_age_days(now_ns, stats.newest_mtime_ns)
-                    let recent: bool = age_days < min_age_days
-                    let preselected: bool = !recent
-                    total_size = std.u64.saturating_add(total_size, stats.bytes)
-                    if preselected {
-                        selected_size = std.u64.saturating_add(selected_size, stats.bytes)
-                    }
-                    candidates.push(PurgeCandidate {
-                        project_name: path_basename(cur),
-                        project_dir: cur.clone(),
-                        artifact_name: e.name.clone(),
+            // 1. Fast path for previously guarded artifacts (skips redundant `git ls-files` spawns!).
+            if use_cache && child_mtime != 0 {
+                if cache_lookup_purge_guard(mut cache, child, child_mtime, now_secs) is .Some(cached_reason) {
+                    guarded.push(PurgeGuardedItem {
                         path: child,
-                        size: stats.bytes,
-                        files: stats.files,
-                        age_days,
-                        recent,
-                        selected: preselected,
-                        cloud_synced: false,
-                        dev: dev_v,
-                        inode: ino_v,
-                        inode_hi: ino_hi_v,
+                        reason: cached_reason,
                     })
                     continue
                 }
-
-                // Never descend into hidden dot dirs (e.g. ~/.vscode, ~/.git, ~/.cargo),
-                // macOS Library, or .app application bundles!
-                if e.name.starts_with(".") || e.name == "Library" || e.name.ends_with(".app") {
-                    continue
-                }
-                if depth + 1 < eff_depth {
-                    stack_p.push(child)
-                    stack_d.push(depth + 1)
-                }
             }
+
+            let parent_dir: str = path_dirname(child)
+            if !is_project_root(parent_dir) {
+                let no_proj: str = "parent directory has no project indicator"
+                if use_cache && child_mtime != 0 {
+                    cache_put_purge_guard(mut cache, child, child_mtime, no_proj, now_secs)
+                }
+                guarded.push(PurgeGuardedItem {
+                    path: child,
+                    reason: no_proj,
+                })
+                continue
+            }
+
+            // 2. Fast path for previously verified unguarded artifacts (`execute_purge` STILL
+            // re-runs all live guards right before deleting!).
+            let cached_stats: Option<TreeStats> = if use_cache && child_mtime != 0 {
+                cache_lookup_dir(mut cache, child, child_mtime, now_secs, DIR_CACHE_TTL_PURGE_SECS)
+            } else {
+                .None
+            }
+            let stats: TreeStats = match cached_stats {
+                .Some(hit) => hit,
+                .None => {
+                    if check_purge_artifact_guard(child) is .Some(guard_reason) {
+                        if use_cache && child_mtime != 0 {
+                            cache_put_purge_guard(mut cache, child, child_mtime, guard_reason, now_secs)
+                        }
+                        guarded.push(PurgeGuardedItem {
+                            path: child,
+                            reason: guard_reason,
+                        })
+                        continue
+                    }
+                    let measured: TreeStats = measure_tree_cached(
+                        child,
+                        ignore_list,
+                        [],
+                        MeasureOpts {
+                            use_cache,
+                            now_secs,
+                            ttl_secs: DIR_CACHE_TTL_PURGE_SECS,
+                        },
+                        mut cache,
+                    )
+                    if use_cache && child_mtime != 0 {
+                        cache_put_dir(mut cache, child, child_mtime, measured, now_secs)
+                    }
+                    measured
+                },
+            }
+            let age_days: u64 = compute_age_days(now_ns, stats.newest_mtime_ns)
+            let recent: bool = age_days < min_age_days
+            let preselected: bool = !recent
+            total_size = std.u64.saturating_add(total_size, stats.bytes)
+            if preselected {
+                selected_size = std.u64.saturating_add(selected_size, stats.bytes)
+            }
+            candidates.push(PurgeCandidate {
+                project_name: path_basename(parent_dir),
+                project_dir: parent_dir,
+                artifact_name: path_basename(child),
+                path: child,
+                size: stats.bytes,
+                files: stats.files,
+                age_days,
+                recent,
+                selected: preselected,
+                cloud_synced: false,
+                dev: dev_v,
+                inode: ino_v,
+                inode_hi: ino_hi_v,
+            })
         }
     }
 

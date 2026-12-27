@@ -406,7 +406,7 @@ priv fn dispatch_cli_inner(
                         },
                     }
                     let ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000
-                    let timing: str = if from_sess || ms < 15 { "⚡ cached (${ms} ms)" } else { "scanned in ${ms} ms" }
+                    let timing: str = if from_sess || ms < 15 { "» cached (${ms} ms)" } else { "scanned in ${ms} ms" }
                     let rows: Vec<ResultRow> = []
                     for c in rep.candidates {
                         rows.push(ResultRow {
@@ -490,7 +490,7 @@ priv fn dispatch_cli_inner(
                     p
                 }
                 let ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000
-                let timing: str = if from_sess || ms < 30 { "⚡ cached (${ms} ms)" } else { "scanned in ${ms} ms" }
+                let timing: str = if from_sess || ms < 30 { "» cached (${ms} ms)" } else { "scanned in ${ms} ms" }
 
                 if plan.candidates.is_empty() {
                     if json {
@@ -661,7 +661,7 @@ priv fn dispatch_cli_inner(
                     p
                 }
                 let ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000
-                let timing: str = if from_sess || ms < 40 { "⚡ cached (${ms} ms)" } else { "scanned in ${ms} ms" }
+                let timing: str = if from_sess || ms < 40 { "» cached (${ms} ms)" } else { "scanned in ${ms} ms" }
 
                 if plan.candidates.is_empty() {
                     if json {
@@ -800,7 +800,7 @@ priv fn dispatch_cli_inner(
                 .None => if json { 0 } else { 50 },
             }
             if json {
-                let rep: AnalyzeReport = analyze_path_cached(target, ignore_list.view_of(), top_n, 10_000_000, now_secs, true, mut sess.analyze_reports, mut sess.disk)
+                let rep: AnalyzeReport = analyze_path_cached(target, ignore_list.view_of(), top_n, 10_000_000, AnalyzeOpts { now_secs, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk)
                 emit_json<AnalyzeReport>(rep, true)?
                 return if rep.scan_status == "unavailable" { 1u8 } else { 0u8 }
             }
@@ -809,7 +809,7 @@ priv fn dispatch_cli_inner(
                 run_interactive_analyze(target, home, trash_dir, ignore_list.view_of(), top_n, ropts, mut logger, mut sess)?
                 return 0u8
             }
-            let rep: AnalyzeReport = analyze_path_cached(target, ignore_list.view_of(), top_n, 10_000_000, now_secs, true, mut sess.analyze_reports, mut sess.disk)
+            let rep: AnalyzeReport = analyze_path_cached(target, ignore_list.view_of(), top_n, 10_000_000, AnalyzeOpts { now_secs, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk)
             write_out_str(render_analyze_report(rep, home, ropts))?
             if rep.scan_status == "unavailable" { 1u8 } else { 0u8 }
         },
@@ -1024,7 +1024,7 @@ priv fn dispatch_cli_inner(
                         },
                     }
                     let ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000
-                    let timing: str = if from_sess || ms < 40 { "⚡ cached (${ms} ms) · Select an app to review" } else { "scanned in ${ms} ms · cached for next open" }
+                    let timing: str = if from_sess || ms < 40 { "» cached (${ms} ms) · Select an app to review" } else { "scanned in ${ms} ms · cached for next open" }
                     let picked_app: InstalledApp = match tui_pick_uninstall_app(apps.view_of(), ropts, timing)? {
                         .Picked { app: pa } => pa,
                         .Rescan => {

@@ -7,9 +7,10 @@
 /// - Mutations immediately invalidate the deleted path, all its descendants, and all ancestors.
 namespace bowie
 
-pub const SCAN_CACHE_VERSION: u64 = 1
+pub const SCAN_CACHE_VERSION: u64 = 2
 pub const DIR_CACHE_TTL_CLEAN_SECS: u64 = 900      // 15 minutes for volatile caches
 pub const DIR_CACHE_TTL_PURGE_SECS: u64 = 1800     // 30 minutes for project build artifacts
+pub const PURGE_ROOT_TTL_SECS: u64 = 900           // 15 minutes for project root artifact index
 pub const DIR_CACHE_TTL_ANALYZE_SECS: u64 = 1800   // 30 minutes for disk analyzer subtrees
 pub const APP_CACHE_TTL_SECS: u64 = 7200           // 2 hours for .app bundle metadata & size
 priv const MAX_CACHED_DIRS: u64 = 4000
@@ -56,11 +57,35 @@ pub struct SlimCacheEntry {
 }
 
 @derive(std.Json, std.Eq, std.Show)
+pub struct PurgeGuardCacheEntry {
+    pub mtime_ns: i64 = 0,
+    pub reason: str = "",
+    pub cached_at_secs: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PathMtime {
+    pub path: str = "",
+    pub mtime_ns: i64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PurgeRootCacheEntry {
+    pub root_mtime_ns: i64 = 0,
+    pub max_depth: u64 = 0,
+    pub child_mtimes: Vec<PathMtime> = [],
+    pub artifact_paths: Vec<str> = [],
+    pub cached_at_secs: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
 pub struct PersistedScanCache {
     pub version: u64 = SCAN_CACHE_VERSION,
     pub dirs: Map<str, DirCacheEntry> = Map.new(),
     pub apps: Map<str, AppCacheEntry> = Map.new(),
     pub slim: Map<str, SlimCacheEntry> = Map.new(),
+    pub purge_guards: Map<str, PurgeGuardCacheEntry> = Map.new(),
+    pub purge_roots: Map<str, PurgeRootCacheEntry> = Map.new(),
 }
 
 /// Live in-memory wrapper around `PersistedScanCache` with dirty tracking and O(1) lookups.
@@ -251,6 +276,112 @@ pub fn cache_put_slim(mut cache: ScanCache, app_path: str, entry: SlimCacheEntry
     cache.dirty = true
 }
 
+/// Looks up a cached purge-guard refusal reason validated against `mtime_ns` and TTL.
+/// Guarded items are NEVER selectable for deletion; live guards still run at deletion time.
+pub fn cache_lookup_purge_guard(
+    mut cache: ScanCache,
+    artifact_path: str,
+    mtime_ns: i64,
+    now_secs: u64,
+) -> Option<str> {
+    let key: str = bowie.safety.normalize_lexical_path(artifact_path)
+    match cache.data.purge_guards.get_view(key) {
+        .Some(e) => {
+            let age: u64 = if now_secs >= e.cached_at_secs { now_secs - e.cached_at_secs } else { 0 }
+            if e.mtime_ns == mtime_ns && age <= DIR_CACHE_TTL_PURGE_SECS {
+                cache.hits = std.u64.saturating_add(cache.hits, 1)
+                return .Some(e.reason.clone())
+            }
+            cache.misses = std.u64.saturating_add(cache.misses, 1)
+            .None
+        },
+        .None => {
+            cache.misses = std.u64.saturating_add(cache.misses, 1)
+            .None
+        },
+    }
+}
+
+/// Stores a purge-guard refusal reason in `ScanCache`.
+pub fn cache_put_purge_guard(
+    mut cache: ScanCache,
+    artifact_path: str,
+    mtime_ns: i64,
+    reason: str,
+    now_secs: u64,
+) {
+    let key: str = bowie.safety.normalize_lexical_path(artifact_path)
+    let _ = cache.data.purge_guards.insert(key, PurgeGuardCacheEntry {
+        mtime_ns,
+        reason: reason.clone(),
+        cached_at_secs: now_secs,
+    })
+    cache.dirty = true
+}
+
+priv fn path_mtimes_equal(a: [PathMtime], b: [PathMtime]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].path != b[i].path || a[i].mtime_ns != b[i].mtime_ns {
+            return false
+        }
+    }
+    true
+}
+
+/// Looks up a cached list of discovered artifact paths under `root`, validated against BOTH
+/// `root_mtime_ns` and every immediate project subdirectory's `mtime_ns`!
+pub fn cache_lookup_purge_root(
+    mut cache: ScanCache,
+    root: str,
+    root_mtime_ns: i64,
+    max_depth: u64,
+    child_mtimes: [PathMtime],
+    now_secs: u64,
+) -> Option<Vec<str>> {
+    let key: str = bowie.safety.normalize_lexical_path(root)
+    match cache.data.purge_roots.get_view(key) {
+        .Some(e) => {
+            let age: u64 = if now_secs >= e.cached_at_secs { now_secs - e.cached_at_secs } else { 0 }
+            if e.root_mtime_ns == root_mtime_ns
+                && e.max_depth == max_depth
+                && age <= PURGE_ROOT_TTL_SECS
+                && path_mtimes_equal(e.child_mtimes.view_of(), child_mtimes)
+            {
+                cache.hits = std.u64.saturating_add(cache.hits, 1)
+                return .Some(e.artifact_paths.clone())
+            }
+            cache.misses = std.u64.saturating_add(cache.misses, 1)
+            .None
+        },
+        .None => {
+            cache.misses = std.u64.saturating_add(cache.misses, 1)
+            .None
+        },
+    }
+}
+
+/// Stores the discovered artifact paths for a project root in `ScanCache`.
+pub fn cache_put_purge_root(
+    mut cache: ScanCache,
+    root: str,
+    root_mtime_ns: i64,
+    max_depth: u64,
+    child_mtimes: Vec<PathMtime>,
+    artifact_paths: Vec<str>,
+    now_secs: u64,
+) {
+    let key: str = bowie.safety.normalize_lexical_path(root)
+    let _ = cache.data.purge_roots.insert(key, PurgeRootCacheEntry {
+        root_mtime_ns,
+        max_depth,
+        child_mtimes: child_mtimes.clone(),
+        artifact_paths: artifact_paths.clone(),
+        cached_at_secs: now_secs,
+    })
+    cache.dirty = true
+}
+
 /// Invalidates `target_path`, every descendant beneath it, and every ancestor directory above it
 /// so deletions/trashes NEVER leave stale byte totals in cache.
 pub fn cache_invalidate_path(mut cache: ScanCache, target_path: str) {
@@ -304,6 +435,37 @@ pub fn cache_invalidate_path(mut cache: ScanCache, target_path: str) {
         let _ = cache.data.slim.remove(k)
         cache.dirty = true
     }
+
+    // 3. Remove matching purge_guards and purge_roots entries
+    let pg_keys: [str] = cache.data.purge_guards.keys_view()
+    let drop_pg: Vec<str> = []
+    for i in 0..pg_keys.len() {
+        let k: str = pg_keys[i].clone()
+        let k_low: str = ascii_lower(k)
+        let k_pref: str = "${k_low}/"
+        if k_low == low || k_low.starts_with(prefix) || low.starts_with(k_pref) {
+            drop_pg.push(k)
+        }
+    }
+    for k in drop_pg {
+        let _ = cache.data.purge_guards.remove(k)
+        cache.dirty = true
+    }
+
+    let pr_keys: [str] = cache.data.purge_roots.keys_view()
+    let drop_pr: Vec<str> = []
+    for i in 0..pr_keys.len() {
+        let k: str = pr_keys[i].clone()
+        let k_low: str = ascii_lower(k)
+        let k_pref: str = if k_low == "/" { "/" } else { "${k_low}/" }
+        if k_low == low || k_low.starts_with(prefix) || low.starts_with(k_pref) {
+            drop_pr.push(k)
+        }
+    }
+    for k in drop_pr {
+        let _ = cache.data.purge_roots.remove(k)
+        cache.dirty = true
+    }
 }
 
 /// Clears all entries in `ScanCache` (used when the user explicitly presses `[r] Rescan`).
@@ -311,6 +473,8 @@ pub fn cache_clear_all(mut cache: ScanCache) {
     cache.data.dirs = Map.new()
     cache.data.apps = Map.new()
     cache.data.slim = Map.new()
+    cache.data.purge_guards = Map.new()
+    cache.data.purge_roots = Map.new()
     cache.hits = 0
     cache.misses = 0
     cache.dirty = true
