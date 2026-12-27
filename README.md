@@ -33,17 +33,17 @@
 
 ```text
 ╭─ bowie status ─────────────────────────────────────────────────────────╮
-│  Health ● 100 Excellent  macbook-air · macOS · up 1h 10m               │
+│  Health ● 100 Excellent  macbook-air · macOS · up 3d 14h               │
 ├────────────────────────────────────────────────────────────────────────┤
-│  CPU     █████░░░░░░░░░░░░░   29.2%  load 3.14 / 2.95 (10c)            │
-│  MEM     ████████████░░░░░░   67.6%  23.2 GB / 34.4 GB (normal)        │
-│  DISK    ██████████░░░░░░░░   55.7%  554 GB used · 440 GB free         │
-│  POWER   80% (on battery · 88 cycles · 100% cap · Normal)              │
+│  CPU     █████░░░░░░░░░░░░░   24.8%  load 1.84 / 1.62 (10c)            │
+│  MEM     ██████████░░░░░░░░   54.1%  17.3 GB / 32.0 GB (normal)        │
+│  DISK    █████████░░░░░░░░░   48.2%  482 GB used · 518 GB free         │
+│  POWER   86% (on battery · 42 cycles · 100% cap · Normal)              │
 ├────────────────────────────────────────────────────────────────────────┤
 │  TOP PROCESSES                                                         │
-│  bowie                            26.9%  pid 36274                     │
-│  backupd                          24.2%  pid 514                       │
-│  sqlite3                          15.6%  pid 26200                     │
+│  WindowServer                     18.4%  pid 142                       │
+│  bowie                            12.1%  pid 4821                      │
+│  mdworker_shared                   6.3%  pid 908                       │
 ╰────────────────────────────────────────────────────────────────────────╯
 ```
 
@@ -51,7 +51,7 @@
 
 ## Benchmarks
 
-Every number below was measured directly on an **Apple M5 MacBook Air** (`arm64`, 10 cores, 32 GiB RAM, macOS 27.3, Blood `0.0.25`, default release build):
+Every number below was measured directly on an **Apple Silicon MacBook Air** (`arm64`, 10 cores, 32 GiB RAM, Blood `0.0.25`, default release build):
 
 | Metric | **bowie** (Blood) | CleanMyMac CLI | Mole (`mo`) |
 |---|---:|---:|---:|
