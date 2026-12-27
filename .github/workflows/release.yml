@@ -64,3 +64,16 @@ jobs:
           TAG="${{ inputs.release_tag || github.ref_name }}"
           ARCHIVE="bowie-${TAG}-${{ matrix.target }}.tar.gz"
           gh release upload "${TAG}" "${ARCHIVE}" "${ARCHIVE}.sha256" --clobber
+
+  publish-checksums:
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    steps:
+      - name: Refresh SHA256SUMS.txt
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ inputs.release_tag || github.ref_name }}"
+          gh release download "${TAG}" --repo "${{ github.repository }}" -p "*.sha256" -D /tmp/sums
+          cat /tmp/sums/*.sha256 | sort -k2 > /tmp/SHA256SUMS.txt
+          gh release upload "${TAG}" /tmp/SHA256SUMS.txt --repo "${{ github.repository }}" --clobber
