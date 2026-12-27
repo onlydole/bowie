@@ -1,0 +1,411 @@
+/// High-speed disk usage analyzer with hardlink deduplication, saturating arithmetic,
+/// non-UTF-8 lossless completeness tracking (`complete` / `partial` / `unavailable`),
+/// virtual kernel filesystem skipping, and JSON export.
+namespace bowie
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub enum ScanStatus {
+    Complete,
+    Partial,
+    Unavailable,
+}
+
+pub fn ScanStatus.label(s: ScanStatus) -> str {
+    match s {
+        .Complete => "complete",
+        .Partial => "partial",
+        .Unavailable => "unavailable",
+    }
+}
+
+/// Summary measurement for any file or directory tree.
+@derive(std.Eq, std.Show, Copy)
+pub struct TreeStats {
+    pub bytes: u64 = 0,
+    pub files: u64 = 0,
+    pub dirs: u64 = 0,
+    pub newest_mtime_ns: i64 = 0,
+    pub status: ScanStatus = ScanStatus.Complete,
+    pub errors: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AnalyzeEntry {
+    pub name: str,
+    pub path: str,
+    pub size: u64,
+    pub files: u64,
+    pub is_dir: bool,
+    pub scan_status: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct LargeFile {
+    pub name: str,
+    pub path: str,
+    pub size: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct AnalyzeReport {
+    pub path: str,
+    pub scan_status: str,
+    pub total_size: u64,
+    pub total_files: u64,
+    pub total_dirs: u64,
+    pub error_count: u64,
+    pub entries: Vec<AnalyzeEntry>,
+    pub large_files: Vec<LargeFile>,
+}
+
+priv fn file_id_key(id: std.sys.FileId) -> str {
+    "${id.dev}:${id.low}:${id.high}"
+}
+
+priv fn is_virtual_kernfs(path: str) -> bool {
+    path == "/proc" || path == "/sys" || path == "/dev"
+        || path.starts_with("/proc/") || path.starts_with("/sys/") || path.starts_with("/dev/")
+}
+
+/// Measures a path recursively without following symlinks, deduplicating hardlinks via `FileId`,
+/// tracking the newest file mtime in nanoseconds (falling back to dir mtime only if empty),
+/// and recording `Partial` on permission errors or non-UTF-8 directory entries.
+pub fn measure_tree(
+    root: str,
+    ignore_list: [str],
+    max_depth: u64,
+) -> TreeStats needs { std.sys.Fs } {
+    let seen_inodes: Set<str> = Set.new()
+    let large_sink: Vec<LargeFile> = []
+    measure_tree_inner(root, ignore_list, [], max_depth, mut seen_inodes, mut large_sink, false, 0, false)
+}
+
+/// Measures a directory tree while skipping both `ignore_list` and explicit `extra_excludes`,
+/// and optionally skipping `is_data_protected_bundle` first-level children (for accurate
+/// `Library/Caches` previews).
+pub fn measure_tree_filtered(
+    root: str,
+    ignore_list: [str],
+    extra_excludes: [str],
+    skip_protected_bundles: bool,
+) -> TreeStats needs { std.sys.Fs } {
+    let seen_inodes: Set<str> = Set.new()
+    let large_sink: Vec<LargeFile> = []
+    measure_tree_inner(root, ignore_list, extra_excludes, 0, mut seen_inodes, mut large_sink, false, 0, skip_protected_bundles)
+}
+
+priv fn measure_tree_inner(
+    root: str,
+    ignore_list: [str],
+    extra_excludes: [str],
+    max_depth: u64,
+    mut seen_inodes: Set<str>,
+    mut large_sink: Vec<LargeFile>,
+    collect_large: bool,
+    large_threshold: u64,
+    skip_protected_bundles: bool,
+) -> TreeStats needs { std.sys.Fs } {
+    let st: std.sys.Stat = try { std.sys.Fs.stat(root)? } catch {
+        std.sys.IoError { .. } => return TreeStats { status: .Unavailable, errors: 1 },
+    }
+    let stats: TreeStats = TreeStats {
+        bytes: 0,
+        files: 0,
+        dirs: 0,
+        newest_mtime_ns: 0,
+        status: .Complete,
+        errors: 0,
+    }
+    if !(st.kind is .Dir) {
+        stats.newest_mtime_ns = st.modified.ns
+        if count_unique_inode(st, mut seen_inodes) {
+            stats.bytes = st.len
+        }
+        stats.files = 1
+        if collect_large && (st.kind is .File) && st.len >= large_threshold {
+            large_sink.push(LargeFile {
+                name: path_basename(root),
+                path: root.clone(),
+                size: st.len,
+            })
+        }
+        return stats
+    }
+
+    let root_dir_mtime: i64 = st.modified.ns
+    let root_dev: u64 = st.dev
+    let stack_paths: Vec<str> = [root.clone()]
+    let stack_depths: Vec<u64> = [0]
+    stats.dirs = 1
+
+    while !stack_paths.is_empty() {
+        let cur_idx: u64 = stack_paths.len() - 1
+        let cur: str = stack_paths[cur_idx].clone()
+        let depth: u64 = stack_depths[cur_idx]
+        stack_paths.truncate(cur_idx)
+        stack_depths.truncate(cur_idx)
+
+        let listing: std.os.DirListing = try { std.sys.Fs.list_lossless(cur)? } catch {
+            std.sys.IoError { .. } => {
+                stats.errors = std.u64.saturating_add(stats.errors, 1)
+                stats.status = .Partial
+                continue
+            },
+        }
+        if !listing.invalid.is_empty() {
+            stats.errors = std.u64.saturating_add(stats.errors, listing.invalid.len())
+            stats.status = .Partial
+        }
+        for e in listing.entries {
+            let child: str = std.path.join(cur, e.name)
+            if is_virtual_kernfs(child) { continue }
+            if is_ignored(child, ignore_list) { continue }
+            if !extra_excludes.is_empty() && is_ignored(child, extra_excludes) { continue }
+            if skip_protected_bundles && depth == 0 && bowie.safety.is_data_protected_bundle(e.name) { continue }
+
+            let cst: std.sys.Stat = try { std.sys.Fs.stat(child)? } catch {
+                std.sys.IoError { .. } => {
+                    stats.errors = std.u64.saturating_add(stats.errors, 1)
+                    stats.status = .Partial
+                    continue
+                },
+            }
+            if cst.kind is .Dir {
+                // Skip crossing into a different mounted device when scanning root `/`.
+                if root == "/" && root_dev != 0 && cst.dev != 0 && cst.dev != root_dev { continue }
+                stats.dirs = std.u64.saturating_add(stats.dirs, 1)
+                if max_depth == 0 || depth + 1 < max_depth {
+                    stack_paths.push(child)
+                    stack_depths.push(depth + 1)
+                }
+            } else {
+                stats.files = std.u64.saturating_add(stats.files, 1)
+                if cst.modified.ns > stats.newest_mtime_ns {
+                    stats.newest_mtime_ns = cst.modified.ns
+                }
+                if count_unique_inode(cst, mut seen_inodes) {
+                    stats.bytes = std.u64.saturating_add(stats.bytes, cst.len)
+                }
+                if collect_large && (cst.kind is .File) && cst.len >= large_threshold {
+                    large_sink.push(LargeFile {
+                        name: e.name.clone(),
+                        path: child,
+                        size: cst.len,
+                    })
+                }
+            }
+        }
+    }
+    if stats.files == 0 {
+        stats.newest_mtime_ns = root_dir_mtime
+    }
+    stats
+}
+
+/// Counts an inode once when `nlink > 1`, preventing hardlinks from inflating disk usage.
+priv fn count_unique_inode(st: std.sys.Stat, mut seen: Set<str>) -> bool {
+    if st.nlink <= 1 { return true }
+    if std.sys.Stat.file_id(st) is .Some(fid) {
+        let key: str = file_id_key(fid)
+        return seen.insert(move key)
+    }
+    true
+}
+
+/// Analyzes `root` (resolving symlinked roots such as `/tmp` on macOS) and returns entries
+/// sorted largest-first alongside top large files.
+pub fn analyze_path(
+    root: str,
+    ignore_list: [str],
+    top_n: u64,
+    large_threshold_bytes: u64,
+) -> AnalyzeReport needs { std.sys.Fs } {
+    let raw_norm: str = bowie.safety.normalize_lexical_path(root)
+    // Follow a symlinked root (like `/tmp` -> `/private/tmp` on macOS) so analyzing it lists
+    // its real contents instead of reporting one 11-byte symlink!
+    let st0_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(raw_norm)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let norm: str = match st0_opt {
+        .Some(st0) if st0.kind is .Symlink => {
+            let resolved: str = (try std.sys.Fs.resolve(raw_norm)).ok() ?? raw_norm.clone()
+            bowie.safety.normalize_lexical_path(resolved)
+        },
+        _ => raw_norm,
+    }
+
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(norm)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let Some(st) = st_opt else {
+        return AnalyzeReport {
+            path: norm,
+            scan_status: ScanStatus.Unavailable.label(),
+            total_size: 0,
+            total_files: 0,
+            total_dirs: 0,
+            error_count: 1,
+            entries: [],
+            large_files: [],
+        }
+    }
+    if !(st.kind is .Dir) {
+        let single: AnalyzeEntry = AnalyzeEntry {
+            name: path_basename(norm),
+            path: norm.clone(),
+            size: st.len,
+            files: 1,
+            is_dir: false,
+            scan_status: ScanStatus.Complete.label(),
+        }
+        return AnalyzeReport {
+            path: norm,
+            scan_status: ScanStatus.Complete.label(),
+            total_size: st.len,
+            total_files: 1,
+            total_dirs: 0,
+            error_count: 0,
+            entries: [single],
+            large_files: [],
+        }
+    }
+
+    let list_res: Option<std.os.DirListing> = try { .Some(std.sys.Fs.list_lossless(norm)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let Some(listing) = list_res else {
+        return AnalyzeReport {
+            path: norm,
+            scan_status: ScanStatus.Unavailable.label(),
+            total_size: 0,
+            total_files: 0,
+            total_dirs: 1,
+            error_count: 1,
+            entries: [],
+            large_files: [],
+        }
+    }
+
+    let seen_inodes: Set<str> = Set.new()
+    let large_files: Vec<LargeFile> = []
+    let entries: Vec<AnalyzeEntry> = []
+    let total_size: u64 = 0
+    let total_files: u64 = 0
+    let total_dirs: u64 = 1
+    let error_count: u64 = listing.invalid.len()
+    let overall_status: ScanStatus = if error_count > 0 { .Partial } else { .Complete }
+
+    for child in listing.entries {
+        let cpath: str = std.path.join(norm, child.name)
+        if is_virtual_kernfs(cpath) { continue }
+        if is_ignored(cpath, ignore_list) { continue }
+        let ts: TreeStats = measure_tree_inner(
+            cpath,
+            ignore_list,
+            [],
+            0,
+            mut seen_inodes,
+            mut large_files,
+            true,
+            large_threshold_bytes,
+            false,
+        )
+        total_size = std.u64.saturating_add(total_size, ts.bytes)
+        total_files = std.u64.saturating_add(total_files, ts.files)
+        total_dirs = std.u64.saturating_add(total_dirs, ts.dirs)
+        error_count = std.u64.saturating_add(error_count, ts.errors)
+        if !(ts.status is .Complete) {
+            overall_status = .Partial
+        }
+        entries.push(AnalyzeEntry {
+            name: child.name.clone(),
+            path: cpath,
+            size: ts.bytes,
+            files: ts.files,
+            is_dir: child.kind is .Dir,
+            scan_status: ts.status.label(),
+        })
+    }
+
+    entries.sort_by { a, b => b.size.cmp(a.size) }
+    large_files.sort_by { a, b => b.size.cmp(a.size) }
+
+    let limit_entries: u64 = if top_n == 0 { entries.len() } else if top_n < entries.len() { top_n } else { entries.len() }
+    let trimmed_entries: Vec<AnalyzeEntry> = []
+    for i in 0..limit_entries {
+        trimmed_entries.push(entries[i].clone())
+    }
+    let limit_large: u64 = if large_files.len() > 20 { 20 } else { large_files.len() }
+    let trimmed_large: Vec<LargeFile> = []
+    for i in 0..limit_large {
+        trimmed_large.push(large_files[i].clone())
+    }
+
+    AnalyzeReport {
+        path: norm,
+        scan_status: overall_status.label(),
+        total_size,
+        total_files,
+        total_dirs,
+        error_count,
+        entries: trimmed_entries,
+        large_files: trimmed_large,
+    }
+}
+
+/// Renders a visual disk usage report with numbered rows, bar charts, percentages, and `+` partial markers.
+pub fn render_analyze_report(rep: AnalyzeReport, home: str, opts: RenderOpts) -> str {
+    let binary: bool = opts.binary
+    let color: bool = opts.color
+    let out: str = ""
+    let shown_root: str = sanitize_terminal_text(shorten_home(rep.path, home))
+    let total_str: str = format_bytes(rep.total_size, binary)
+    let partial_suffix: str = if rep.scan_status == "complete" { "" } else { "+" }
+    out.push(bold(color, "Analyze Disk: ${shown_root}"))
+    out.push("  (${total_str}${partial_suffix}, ${rep.total_files} files, ${rep.total_dirs} dirs")
+    if rep.scan_status != "complete" {
+        out.push(", ${yellow(color, rep.scan_status)}")
+    }
+    out.push(")\n\n")
+
+    if rep.entries.is_empty() {
+        out.push(dim(color, "  (empty directory or all entries ignored)\n"))
+        return out
+    }
+
+    for i in 0..rep.entries.len() {
+        let e: AnalyzeEntry = rep.entries[i].clone()
+        let pct: f64 = if rep.total_size > 0 {
+            (e.size.to_f64() * 100.0) / rep.total_size.to_f64()
+        } else {
+            0.0
+        }
+        let bar: str = render_bar(pct, 24)
+        let size_s: str = if e.scan_status == "unavailable" {
+            "unknown"
+        } else if e.scan_status == "partial" {
+            "${format_bytes(e.size, binary)}+"
+        } else {
+            format_bytes(e.size, binary)
+        }
+        let arrow: str = if e.is_dir { "/" } else { "" }
+        let name_s: str = "${sanitize_terminal_text(e.name)}${arrow}"
+        let rank: str = pad_left("${i + 1}.", 3)
+        let pct_s: str = pad_left(format_percent(pct), 6)
+        let sz_s: str = pad_left(size_s, 10)
+        out.push("  ${dim(color, rank)} ${cyan(color, bar)} ${pct_s}  ${bold(color, sz_s)}  ${name_s}\n")
+    }
+
+    if !rep.large_files.is_empty() {
+        out.push("\n")
+        out.push(bold(color, "Largest Files\n"))
+        let show_n: u64 = if rep.large_files.len() > 8 { 8 } else { rep.large_files.len() }
+        for i in 0..show_n {
+            let lf: LargeFile = rep.large_files[i].clone()
+            let sz: str = pad_left(format_bytes(lf.size, binary), 10)
+            let p: str = sanitize_terminal_text(shorten_home(lf.path, home))
+            out.push("  ${yellow(color, sz)}  ${p}\n")
+        }
+    }
+    out
+}

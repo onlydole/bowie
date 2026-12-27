@@ -1,0 +1,415 @@
+/// Comprehensive deterministic tests covering every engine, council regression,
+/// macOS & Linux status collectors, Mach-O slim parsing, and CLI parsing.
+namespace bowie
+
+test "formatting: bytes rounding boundary, full CSI/OSC/bidi sanitizer, and unclamped CPU %" {
+    assert format_bytes(512, false) == "512 B"
+    assert format_bytes(1500, false) == "1.5 KB"
+    assert format_bytes(999_999, false) == "1.0 MB"
+    assert format_bytes(1024, true) == "1.0 KiB"
+    assert format_bytes(1048575, true) == "1.0 MiB"
+    assert format_bytes(2_500_000_000, false) == "2.5 GB"
+    assert format_age_secs(45) == "45s"
+    assert format_age_secs(3600 * 3) == "3h"
+    assert format_age_secs(86400 * 14) == "14d"
+    assert format_uptime(3 * 86400 + 12 * 3600 + 45 * 60) == "3d 12h 45m"
+    assert format_percent(45.24) == "45.2%"
+    assert format_cpu_percent(245.6) == "245.6%"
+    assert render_bar(50.0, 4) == "██░░"
+    assert glob_match("com.apple.*", "com.apple.Safari")
+    assert !glob_match("com.apple.*", "com.google.Chrome")
+    assert glob_match_ci("*.DMG", "Photoshop.dmg")
+    assert expand_tilde("~/Projects", "/Users/alice") == "/Users/alice/Projects"
+    assert expand_tilde("$$HOME/Projects", "/Users/alice") == "/Users/alice/Projects"
+    assert shorten_home("/Users/alice/Projects/app", "/Users/alice") == "~/Projects/app"
+    assert format_utc_rfc3339(0) == "1970-01-01T00:00:00Z"
+    assert format_utc_rfc3339(1704067200) == "2024-01-01T00:00:00Z"
+
+    // Full CSI + OSC + Unicode LRM (U+200E) + C1 (U+009B) stripping leaves ZERO escape payloads!
+    let raw_bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw_bytes.push_str("WhatsApp\x1b[31m\x1b]0;evil\x07")
+    raw_bytes.push_byte(0xe2u8)
+    raw_bytes.push_byte(0x80u8)
+    raw_bytes.push_byte(0x8eu8)
+    raw_bytes.push_byte(0xc2u8)
+    raw_bytes.push_byte(0x9bu8)
+    raw_bytes.push_str("App\n")
+    let raw_name: str = raw_bytes.to_str()?
+    assert sanitize_terminal_text(raw_name) == "WhatsAppApp"
+}
+
+test "config and ignore list expand ~ and $HOME, reject invalid entries, and honor Mole whitelist" {
+    provide { std.sys.MemFs } {
+        let home: str = "/Users/alice"
+        let cfg_dir: str = "/Users/alice/.config/bowie"
+        let cfg: BowieConfig = load_config(cfg_dir)?
+        assert cfg.purge_min_age_days == 7
+
+        cfg.purge_min_age_days = 14
+        cfg.default_binary_units = true
+        save_config(cfg_dir, cfg)?
+        let reloaded: BowieConfig = load_config(cfg_dir)?
+        assert reloaded.purge_min_age_days == 14
+        assert reloaded.default_binary_units
+
+        let (added1, norm1) = ignore_add(cfg_dir, home, "~/Projects/keep-me")?
+        assert added1 && norm1 == "/Users/alice/Projects/keep-me"
+        let (added2, _) = ignore_add(cfg_dir, home, "/Users/alice/Projects/keep-me")?
+        assert !added2
+
+        // Rejects empty, comment, and control-char ignore entries!
+        let bad_empty: bool = try { let _ = ignore_add(cfg_dir, home, "")?; false } catch {
+            IgnoreInputError { .. } => true,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert bad_empty
+        let bad_hash: bool = try { let _ = ignore_add(cfg_dir, home, "#comment")?; false } catch {
+            IgnoreInputError { .. } => true,
+            std.sys.IoError { .. } => false,
+            std.Malformed { .. } => false,
+        }
+        assert bad_hash
+
+        // Legacy Mole whitelist with `$HOME/...` is expanded and honored!
+        std.sys.Fs.make_dir_all("/Users/alice/.config/mole")?
+        std.sys.write_text("/Users/alice/.config/mole/whitelist", "$$HOME/Library/Caches/legacy-keep\n")?
+
+        let wl: Vec<str> = load_ignore_list(cfg_dir, home)?
+        assert is_ignored("/Users/alice/Projects/keep-me/node_modules", wl.view_of())
+        assert is_ignored("/Users/alice/Library/Caches/legacy-keep", wl.view_of())
+        assert bowie.safety.matching_ignored_descendant("/Users/alice/Projects", wl.view_of()) is .Some(_)
+
+        let (rem, _) = ignore_remove(cfg_dir, home, "~/Projects/keep-me")?
+        assert rem
+    }
+}
+
+test "clean engine is disjoint on nested macOS targets, protects own log_dir, and skips symlink containers" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess } {
+        let home: str = "/Users/alice"
+        let cfg_dir: str = "/Users/alice/.config/bowie"
+        let log_dir: str = "/Users/alice/Library/Logs/bowie"
+
+        // Own audit log under ~/Library/Logs/bowie MUST survive cleaning User Logs!
+        std.sys.Fs.make_dir_all(log_dir)?
+        std.sys.write_text("${log_dir}/operations.jsonl", "{}\n")?
+        std.sys.Fs.make_dir_all("/Users/alice/Library/Logs/OtherApp")?
+        std.sys.write_text("/Users/alice/Library/Logs/OtherApp/old.log", "12345")?
+
+        // Nested macOS targets: Library/Caches + Library/Caches/Homebrew MUST be disjoint!
+        std.sys.Fs.make_dir_all("/Users/alice/Library/Caches/Homebrew")?
+        std.sys.write_text("/Users/alice/Library/Caches/Homebrew/bottle.tar", "0123456789")?
+        std.sys.Fs.make_dir_all("/Users/alice/Library/Caches/com.example.demo")?
+        std.sys.write_text("/Users/alice/Library/Caches/com.example.demo/cache.bin", "12345")?
+        std.sys.Fs.make_dir_all("/Users/alice/Library/Caches/com.1password.1password")?
+        std.sys.write_text("/Users/alice/Library/Caches/com.1password.1password/vault.cache", "secret")?
+
+        // Symlinked container `~/.cache/pip -> ~/Documents/real` MUST be skipped!
+        std.sys.Fs.make_dir_all("/Users/alice/Documents/real")?
+        std.sys.write_text("/Users/alice/Documents/real/keep.txt", "important")?
+        std.sys.Fs.make_dir_all("/Users/alice/.cache")?
+        std.sys.Fs.symlink("/Users/alice/Documents/real", "/Users/alice/.cache/pip")?
+
+        let eff_wl: Vec<str> = effective_ignore_list([], cfg_dir, log_dir)
+        let plan: CleanPlan = scan_clean(home, .All, eff_wl.view_of(), true)
+
+        // Verify zero double-counting: Homebrew (10B) + com.example.demo (5B) + OtherApp (5B) = 20B!
+        assert plan.total_size == 20
+
+        // Deselect Homebrew while leaving User Caches selected -> Homebrew MUST survive!
+        for c in mut plan.candidates {
+            if c.label == "Homebrew Cache" { c.selected = false }
+        }
+
+        let logger: OpLogger = OpLogger.start(log_dir, "clean", OpLogMode { dry_run: false, enabled: true }, 43u32)
+        let rep: CleanReport = execute_clean(plan, home, eff_wl.view_of(), false, "/Users/alice/.Trash", mut logger)
+        assert rep.failed_count == 0
+        assert !std.sys.Fs.exists("/Users/alice/Library/Caches/com.example.demo")?
+        assert !std.sys.Fs.exists("/Users/alice/Library/Logs/OtherApp")?
+        // Protected items survived:
+        assert std.sys.Fs.exists("/Users/alice/Library/Caches/Homebrew/bottle.tar")?
+        assert std.sys.Fs.exists("/Users/alice/Library/Caches/com.1password.1password/vault.cache")?
+        assert std.sys.Fs.exists("${log_dir}/operations.jsonl")?
+        assert std.sys.Fs.exists("/Users/alice/Documents/real/keep.txt")?
+    }
+}
+
+test "macOS /tmp -> /private/tmp symlinked HOME preserves ignored child and avoids nested double-count" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess } {
+        std.sys.Fs.make_dir_all("/private/tmp/fixture-home/Library/Caches/Homebrew")?
+        std.sys.Fs.make_dir_all("/private/tmp/fixture-home/Library/Caches/com.example.foo")?
+        std.sys.Fs.make_dir_all("/private/tmp/fixture-home/Library/Caches/Google/Chrome/Default")?
+        std.sys.Fs.symlink("/private/tmp", "/tmp")?
+
+        std.sys.write_text("/private/tmp/fixture-home/Library/Caches/Homebrew/b.tar", "123456")?
+        std.sys.write_text("/private/tmp/fixture-home/Library/Caches/com.example.foo/a.cache", "12345")?
+        std.sys.write_text("/private/tmp/fixture-home/Library/Caches/Google/Chrome/Default/keep.dat", "ignored-child")?
+
+        let home: str = "/tmp/fixture-home"
+        let cfg_dir: str = "/tmp/fixture-home/.config/bowie"
+        let log_dir: str = "/tmp/fixture-home/Library/Logs/bowie"
+        let wl: Vec<str> = effective_ignore_list(
+            ["/tmp/fixture-home/Library/Caches/Google/Chrome/Default"],
+            cfg_dir,
+            log_dir,
+        )
+
+        // Preview MUST NOT double-count Homebrew (6B) + com.example.foo (5B) = 11B!
+        let plan: CleanPlan = scan_clean(home, .All, wl.view_of(), true)
+        assert plan.total_size == 11
+
+        let dry_logger: OpLogger = OpLogger.start(log_dir, "clean-dry", OpLogMode { dry_run: true, enabled: false }, 1u32)
+        let dry_rep: CleanReport = execute_clean(plan, home, wl.view_of(), true, "/tmp/fixture-home/.Trash", mut dry_logger)
+        assert dry_rep.total_bytes_freed == 11
+
+        let real_logger: OpLogger = OpLogger.start(log_dir, "clean", OpLogMode { dry_run: false, enabled: true }, 2u32)
+        let rep: CleanReport = execute_clean(plan, home, wl.view_of(), false, "/tmp/fixture-home/.Trash", mut real_logger)
+        assert rep.failed_count == 0
+        assert rep.total_bytes_freed == 11
+        // Ignored Chrome profile file MUST survive even though HOME is /tmp -> /private/tmp!
+        assert std.sys.Fs.exists("/private/tmp/fixture-home/Library/Caches/Google/Chrome/Default/keep.dat")?
+        assert !std.sys.Fs.exists("/private/tmp/fixture-home/Library/Caches/com.example.foo")?
+    }
+}
+
+test "purge engine enforces guards, skips dot dirs, protects cloud paths, and respects age threshold" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess } {
+        let home: str = "/Users/alice"
+        // Safe project artifact
+        std.sys.Fs.make_dir_all("/Users/alice/Projects/web/node_modules")?
+        std.sys.write_text("/Users/alice/Projects/web/package.json", "{}")?
+        std.sys.write_text("/Users/alice/Projects/web/node_modules/pkg.js", "module.exports={}")?
+
+        // Hidden dot dir `~/.vscode/extensions/ext/dist` MUST be skipped when scanning `~`!
+        std.sys.Fs.make_dir_all("/Users/alice/.vscode/extensions/ext/dist")?
+        std.sys.write_text("/Users/alice/.vscode/extensions/ext/package.json", "{}")?
+        std.sys.write_text("/Users/alice/.vscode/extensions/ext/dist/main.js", "code")?
+
+        // Guard 1: nested .git repo inside `vendor` must be refused.
+        std.sys.Fs.make_dir_all("/Users/alice/Projects/phpapp/vendor/sub/repo/.git")?
+        std.sys.write_text("/Users/alice/Projects/phpapp/composer.json", "{}")?
+
+        // Guard 2: Solana keypair `deploy-keypair.json` inside `target` must be refused.
+        std.sys.Fs.make_dir_all("/Users/alice/Projects/sol/target/deploy")?
+        std.sys.write_text("/Users/alice/Projects/sol/Cargo.toml", "[package]")?
+        std.sys.write_text("/Users/alice/Projects/sol/target/deploy/prog-keypair.json", "[1,2,3]")?
+
+        // Guard 3: Cloud-synced project under Dropbox must be guarded!
+        std.sys.Fs.make_dir_all("/Users/alice/Dropbox/app/node_modules")?
+        std.sys.write_text("/Users/alice/Dropbox/app/package.json", "{}")?
+        std.sys.write_text("/Users/alice/Dropbox/app/node_modules/x.js", "x")?
+
+        let roots: Vec<str> = ["/Users/alice"]
+        let plan: PurgePlan = scan_purge(roots.view_of(), home, [], 0, 6)
+        assert plan.candidates.len() == 1
+        assert plan.candidates[0].path == "/Users/alice/Projects/web/node_modules"
+        assert plan.guarded.len() == 3
+
+        let logger: OpLogger = OpLogger.start("/Users/alice/logs", "purge", OpLogMode { dry_run: false, enabled: true }, 10u32)
+        let rep: PurgeReport = execute_purge(plan, home, [], false, "/Users/alice/.Trash", mut logger)
+        assert rep.removed_count == 1
+        assert !std.sys.Fs.exists("/Users/alice/Projects/web/node_modules")?
+        assert std.sys.Fs.exists("/Users/alice/.vscode/extensions/ext/dist/main.js")?
+        assert std.sys.Fs.exists("/Users/alice/Dropbox/app/node_modules/x.js")?
+        assert std.sys.Fs.exists("/Users/alice/Projects/sol/target/deploy/prog-keypair.json")?
+    }
+}
+
+test "analyze engine resolves symlinked roots, deduplicates hardlinks, and exports JSON" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/private/tmp/data/big")?
+        std.sys.Fs.make_dir_all("/private/tmp/data/small")?
+        std.sys.write_text("/private/tmp/data/big/one.bin", "01234567890123456789")?
+        std.sys.Fs.link_os(
+            std.path.OsPath.from_str("/private/tmp/data/big/one.bin"),
+            std.path.OsPath.from_str("/private/tmp/data/big/two.bin"),
+        )?
+        std.sys.write_text("/private/tmp/data/small/tiny.txt", "hi")?
+        // Symlinked root `/tmp -> /private/tmp` (like macOS) still lists real contents!
+        std.sys.Fs.symlink("/private/tmp", "/tmp")?
+
+        let rep: AnalyzeReport = analyze_path("/tmp/data", [], 10, 10)
+        assert rep.scan_status == "complete"
+        assert rep.entries.len() == 2
+        assert rep.entries[0].name == "big"
+        assert rep.entries[0].size == 20
+        assert rep.total_size == 22
+    }
+}
+
+test "installer engine skips .AppImage and symlinks, leaves .iso unchecked, and routes to Trash" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess } {
+        let home: str = "/Users/alice"
+        std.sys.Fs.make_dir_all("/Users/alice/Downloads")?
+        std.sys.write_text("/Users/alice/Downloads/App-1.0.dmg", "dmg-payload")?
+        std.sys.write_text("/Users/alice/Downloads/Ubuntu.iso", "iso-payload")?
+        std.sys.write_text("/Users/alice/Downloads/Obsidian.AppImage", "live-app")?
+        std.sys.write_text("/Users/alice/Downloads/real.txt", "keep")?
+        std.sys.Fs.symlink("/Users/alice/Downloads/real.txt", "/Users/alice/Downloads/link.dmg")?
+
+        let plan: InstallerPlan = scan_installers(home, .None, [])
+        assert plan.candidates.len() == 2
+        // `.iso` is unchecked by default, `.dmg` is checked.
+        let logger: OpLogger = OpLogger.start("/Users/alice/logs", "installer", OpLogMode { dry_run: false, enabled: true }, 7u32)
+        let rep: InstallerReport = execute_installers(plan, [], .Trash, "/Users/alice/.Trash", mut logger)
+        assert rep.removed_count == 1
+        assert rep.skipped_count == 1
+        assert !std.sys.Fs.exists("/Users/alice/Downloads/App-1.0.dmg")?
+        assert std.sys.Fs.exists("/Users/alice/.Trash/App-1.0.dmg")?
+        assert std.sys.Fs.exists("/Users/alice/Downloads/Ubuntu.iso")?
+        assert std.sys.Fs.exists("/Users/alice/Downloads/Obsidian.AppImage")?
+    }
+}
+
+test "status health score and macOS/Linux parsers handle Apple Silicon vm_stat, boottime, pmset, spaces in ps, and huge inputs" {
+    // Apple Silicon 16384-byte page size vm_stat + pressure level 2 (warn)
+    let vm_sample: str = "Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                             100000.\nPages inactive:                         200000.\nPages speculative:                       50000.\nPages purgeable:                         50000.\n"
+    let mac_mem: MemoryStatus = parse_macos_vm_stat(vm_sample, 16_000_000_000, 2)
+    assert mac_mem.available_metric
+    assert mac_mem.available == 400_000 * 16384
+    assert mac_mem.pressure == "warn"
+
+    assert parse_macos_boottime("{ sec = 1700000000, usec = 123456 } Tue Nov 14", 1700003600) == 3600
+
+    let batt: BatteryStatus = parse_macos_pmset_batt("Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1)\t84%; discharging; 5:12 remaining")
+    assert batt.present && batt.level_percent == 84 && !batt.charging
+    let batt2: BatteryStatus = enrich_macos_battery_ioreg(batt, "  | |   \"CycleCount\" = 88\n  | |   \"AppleRawMaxCapacity\" = 4500\n  | |   \"DesignCapacity\" = 5000\n  | |   \"PermanentFailureStatus\" = 0\n")
+    assert batt2.cycle_count == 88 && batt2.capacity_percent == 90 && batt2.health == "Normal"
+    let batt3: BatteryStatus = enrich_macos_battery_ioreg(batt, "  | |   \"CycleCount\" = 712\n  | |   \"AppleRawMaxCapacity\" = 3500\n  | |   \"DesignCapacity\" = 5000\n  | |   \"PermanentFailureStatus\" = 0\n")
+    assert batt3.cycle_count == 712 && batt3.capacity_percent == 70 && batt3.health == "Service Recommended"
+
+    let top_cpu: Option<f64> = parse_macos_top_cpu("CPU usage: 10.0% user, 5.0% sys, 85.0% idle\nCPU usage: 22.5% user, 7.5% sys, 70.0% idle\n")
+    assert top_cpu == .Some(30.0)
+
+    // Saturating math: u64.MAX in /proc/meminfo MUST NOT trap!
+    let huge_mem: MemoryStatus = parse_linux_meminfo("MemTotal: 18446744073709551615 kB\nMemAvailable: 1000 kB\n")
+    assert huge_mem.total == std.u64.MAX
+
+    // Process names with spaces are preserved intact!
+    let ps_text: str = "100 1 S 12.5 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome Helper\n101 100 Z 0.0 defunct\n"
+    let (procs, zc, zp) = parse_ps_output(ps_text)
+    assert zc == 1
+    assert procs[0].name == "Google Chrome Helper"
+    assert zp[0].name == "Google Chrome Helper"
+
+    // SMART failing caps score at <= 44.
+    let smart_bad: HealthResult = calculate_health_score(
+        CpuStatus { usage: 10.0, logical_cpu: 8 },
+        MemoryStatus { used_percent: 30.0, pressure: "normal" },
+        [DiskStatus { mount: "/", total: 500_000_000_000, used: 100_000_000_000, free: 400_000_000_000, used_percent: 20.0, smart_status: "failing" }],
+        DiskIoStatus {},
+        ThermalStatus {},
+        BatteryStatus {},
+        100,
+    )
+    assert smart_bad.score <= 44
+}
+
+test "slim Mach-O universal binary header parser extracts exact x86_64 and arm64 slice sizes" {
+    // Construct a synthetic 32-bit big-endian FAT_MAGIC (0xCAFEBABE) header with 2 slices:
+    // slice 0: x86_64 (0x01000007), size = 0x00100000 (1,048,576 bytes)
+    // slice 1: arm64  (0x0100000C), size = 0x00080000 (524,288 bytes)
+    let hdr: std.bytes.Bytes = std.bytes.Bytes.new()
+    hdr.push_u32_be(0xCAFE_BABEu32)
+    hdr.push_u32_be(2u32)
+    // Slice 0 (20 bytes): cputype, cpusubtype, offset, size, align
+    hdr.push_u32_be(0x0100_0007u32)
+    hdr.push_u32_be(3u32)
+    hdr.push_u32_be(4096u32)
+    hdr.push_u32_be(1_048_576u32)
+    hdr.push_u32_be(12u32)
+    // Slice 1 (20 bytes)
+    hdr.push_u32_be(0x0100_000Cu32)
+    hdr.push_u32_be(0u32)
+    hdr.push_u32_be(1_052_672u32)
+    hdr.push_u32_be(524_288u32)
+    hdr.push_u32_be(12u32)
+
+    let info: FatSliceInfo = parse_macho_fat_header(hdr.view_of())
+    assert info.is_universal && info.has_arm64 && info.has_x86_64
+    assert info.x86_64_bytes == 1_048_576
+    assert info.arm64_bytes == 524_288
+}
+
+test "uninstall engine rejects dot bundle ID, aborts on failed bundle removal, and trashes safe apps" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess } {
+        let home: str = "/Users/alice"
+        // Malicious app with `.` as bundle ID MUST be refused (never wipes ~/Library/Caches)!
+        std.sys.Fs.make_dir_all("/Applications/Evil.app/Contents")?
+        std.sys.write_text(
+            "/Applications/Evil.app/Contents/Info.plist",
+            "<plist><dict><key>CFBundleIdentifier</key><string>.</string><key>CFBundleName</key><string>.</string></dict></plist>",
+        )?
+
+        // Legitimate app
+        std.sys.Fs.make_dir_all("/Applications/Demo.app/Contents")?
+        std.sys.write_text(
+            "/Applications/Demo.app/Contents/Info.plist",
+            "<plist><dict><key>CFBundleIdentifier</key><string>com.example.demo</string><key>CFBundleDisplayName</key><string>Demo App</string></dict></plist>",
+        )?
+        std.sys.Fs.make_dir_all("/Users/alice/Library/Caches/com.example.demo")?
+        std.sys.write_text("/Users/alice/Library/Caches/com.example.demo/a.cache", "cached")?
+        std.sys.Fs.make_dir_all("/Users/alice/Library/Preferences")?
+        std.sys.write_text("/Users/alice/Library/Preferences/com.example.demo.plist", "prefs")?
+
+        let apps: Vec<InstalledApp> = discover_installed_apps(home, [], true)
+        assert apps.len() == 2
+        let evil_opt: Option<InstalledApp> = .None
+        let demo_opt: Option<InstalledApp> = .None
+        for a in apps {
+            if a.path.ends_with("Evil.app") { evil_opt = .Some(a.clone()) }
+            if a.bundle_id == "com.example.demo" { demo_opt = .Some(a.clone()) }
+        }
+        let Some(evil) = evil_opt else { assert false; return }
+        assert evil.protected
+        let evil_plan: UninstallPlan = plan_uninstall(evil, home, true, [])
+        assert !evil_plan.refused_reason.is_empty()
+
+        let Some(demo) = demo_opt else { assert false; return }
+        let plan: UninstallPlan = plan_uninstall(demo, home, false, [])
+        assert plan.refused_reason.is_empty()
+        // Preferences stay in personal_data unless `--with-data`!
+        assert plan.personal_data.len() == 1
+
+        // If bundle is ignored/refused at execution, caches MUST NOT be touched!
+        let logger_fail: OpLogger = OpLogger.start("/Users/alice/logs", "uninstall", OpLogMode { dry_run: false, enabled: true }, 98u32)
+        let block_bundle: Vec<str> = ["/Applications/Demo.app"]
+        let blocked_rep: UninstallReport = execute_uninstall(plan, block_bundle.view_of(), .Trash, "/Users/alice/.Trash", mut logger_fail)
+        assert blocked_rep.removed_count == 0
+        assert std.sys.Fs.exists("/Users/alice/Library/Caches/com.example.demo/a.cache")?
+
+        // Normal uninstall moves bundle + cache to Trash and keeps preferences!
+        let logger: OpLogger = OpLogger.start("/Users/alice/logs", "uninstall", OpLogMode { dry_run: false, enabled: true }, 99u32)
+        let rep: UninstallReport = execute_uninstall(plan, [], .Trash, "/Users/alice/.Trash", mut logger)
+        assert rep.removed_count == 2
+        assert !std.sys.Fs.exists("/Applications/Demo.app")?
+        assert std.sys.Fs.exists("/Users/alice/Library/Preferences/com.example.demo.plist")?
+        assert std.sys.Fs.exists("/Users/alice/.Trash/Demo.app")?
+    }
+}
+
+test "optimize refuses purgeable snapshot thinning without --confirm-snapshots" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, std.sys.SystemProcess } {
+        let logger: OpLogger = OpLogger.start("/Users/alice/logs", "optimize", OpLogMode { dry_run: true, enabled: true }, 5u32)
+        let rep: OptimizeReport = run_optimize(.All, OptimizeOptions { dry_run: true, confirm_snapshots: false }, mut logger)
+        assert rep.results.len() == 2
+        assert rep.applied == 0
+    }
+}
+
+test "CLI parser handles all 13 commands, flags, completion, slim, and British analyse alias" {
+    assert (parse_cli(["clean", "dev", "--dry-run", "--json"])?).cmd is .Clean { dry_run: true, json: true, .. }
+    assert (parse_cli(["purge", "~/Projects", "-d", "14", "--force"])?).cmd is .Purge { force: true, .. }
+    assert (parse_cli(["analyse", "/tmp", "--json"])?).cmd is .Analyze { json: true, .. }
+    assert (parse_cli(["status", "--watch", "-i", "1", "-c", "3"])?).cmd is .Status { watch: true, .. }
+    assert (parse_cli(["installer", "--permanent", "--dry-run"])?).cmd is .Installer { permanent: true, dry_run: true, .. }
+    assert (parse_cli(["slim", "--json"])?).cmd is .Slim { json: true }
+    assert (parse_cli(["optimize", "purgeable", "--confirm-snapshots", "--dry-run"])?).cmd is .Optimize { confirm_snapshots: true, dry_run: true, .. }
+    assert (parse_cli(["uninstall", "--list", "--json"])?).cmd is .Uninstall { list: true, json: true, .. }
+    assert (parse_cli(["ignore", "add", "~/Projects/important", "--json"])?).cmd is .Ignore { json: true, .. }
+    assert (parse_cli(["history", "-n", "10", "--json"])?).cmd is .History { json: true, .. }
+    assert (parse_cli(["config", "--set-age-days", "14", "--json"])?).cmd is .Config { json: true, .. }
+    assert (parse_cli(["completion", "zsh"])?).cmd is .Completion { .. }
+    assert (parse_cli(["cat"])?).cmd is .Cat
+}

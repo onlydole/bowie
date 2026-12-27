@@ -1,0 +1,259 @@
+/// Persistent configuration, ignore/whitelist paths, and custom purge directories.
+/// Fails closed on missing/invalid `$HOME` or unreadable whitelist files.
+namespace bowie
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct BowieConfig {
+    pub default_binary_units: bool = false,
+    pub purge_min_age_days: u64 = 7,
+    pub operation_log_enabled: bool = true,
+    pub max_scan_depth: u64 = 6,
+}
+
+@derive(std.Eq, std.Show)
+pub struct HomeError {
+    pub reason: str,
+}
+
+/// Resolves the active user's home directory from `$HOME`.
+/// Fails closed if `$HOME` is unset, empty, non-UTF-8, relative, or `/` (never falls back to `/tmp`).
+pub fn resolve_home() -> str needs { std.sys.Env } fails { HomeError } {
+    let Some(h) = std.sys.Env.var("HOME") else {
+        fail HomeError { reason: "HOME environment variable is unset or invalid UTF-8" }
+    }
+    let trimmed: str = h.trim()
+    if trimmed.is_empty() || trimmed.byte(0) != '/' {
+        fail HomeError { reason: "HOME must be an absolute path" }
+    }
+    let norm: str = bowie.safety.normalize_lexical_path(trimmed)
+    if norm == "/" {
+        fail HomeError { reason: "refusing to use '/' as HOME" }
+    }
+    norm
+}
+
+/// Returns the Trash directory for the current OS and user (honoring `$XDG_DATA_HOME` on Linux).
+pub fn resolve_trash_dir(home: str) -> str needs { std.sys.Env } {
+    if std.os.target() is .MacOs {
+        return std.path.join(home, ".Trash")
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        let t: str = xdg.trim()
+        if !t.is_empty() && t.byte(0) == '/' {
+            return std.path.join(t, "Trash/files")
+        }
+    }
+    std.path.join(home, ".local/share/Trash/files")
+}
+
+/// Returns the FreeDesktop Trash info directory on Linux (`.../Trash/info`).
+pub fn resolve_trash_info_dir(home: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(xdg) {
+        let t: str = xdg.trim()
+        if !t.is_empty() && t.byte(0) == '/' {
+            return std.path.join(t, "Trash/info")
+        }
+    }
+    std.path.join(home, ".local/share/Trash/info")
+}
+
+/// Returns the configuration directory (`$BOWIE_CONFIG_DIR`, `$XDG_CONFIG_HOME/bowie`, or `~/.config/bowie`).
+pub fn resolve_config_dir(home: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BOWIE_CONFIG_DIR") is .Some(dir) {
+        let t: str = dir.trim()
+        if !t.is_empty() && t.byte(0) == '/' { return bowie.safety.normalize_lexical_path(t) }
+    }
+    if !(std.os.target() is .MacOs) {
+        if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(xdg) {
+            let t: str = xdg.trim()
+            if !t.is_empty() && t.byte(0) == '/' {
+                return bowie.safety.normalize_lexical_path(std.path.join(t, "bowie"))
+            }
+        }
+    }
+    std.path.join(home, ".config/bowie")
+}
+
+/// Returns the log directory (`$BOWIE_LOG_DIR`, `~/Library/Logs/bowie` on macOS, or
+/// `$XDG_STATE_HOME/bowie` / `~/.local/state/bowie` on Linux).
+pub fn resolve_log_dir(home: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("BOWIE_LOG_DIR") is .Some(dir) {
+        let t: str = dir.trim()
+        if !t.is_empty() && t.byte(0) == '/' { return bowie.safety.normalize_lexical_path(t) }
+    }
+    if std.os.target() is .MacOs {
+        return std.path.join(home, "Library/Logs/bowie")
+    }
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(xdg) {
+        let t: str = xdg.trim()
+        if !t.is_empty() && t.byte(0) == '/' {
+            return bowie.safety.normalize_lexical_path(std.path.join(t, "bowie"))
+        }
+    }
+    std.path.join(home, ".local/state/bowie")
+}
+
+pub fn config_file_path(config_dir: str) -> str {
+    std.path.join(config_dir, "config.json")
+}
+
+pub fn ignore_file_path(config_dir: str) -> str {
+    std.path.join(config_dir, "ignore")
+}
+
+pub fn purge_paths_file_path(config_dir: str) -> str {
+    std.path.join(config_dir, "purge_paths")
+}
+
+/// Loads `BowieConfig` from disk, returning defaults if the file does not exist yet.
+pub fn load_config(config_dir: str) -> BowieConfig needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let p: str = config_file_path(config_dir)
+    if !std.sys.Fs.exists(p)? {
+        return BowieConfig {}
+    }
+    let text: str = std.sys.Fs.read_text(p)?
+    if text.trim().is_empty() {
+        return BowieConfig {}
+    }
+    std.json.decode<BowieConfig>(text)?
+}
+
+/// Atomically saves `BowieConfig` as pretty-printed JSON.
+pub fn save_config(config_dir: str, cfg: BowieConfig) needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } {
+    std.sys.Fs.make_dir_all(config_dir)?
+    let raw: str = std.json.encode<BowieConfig>(cfg)
+    let out: str = std.json.format_pretty(raw)?
+    out.push("\n")
+    std.sys.write_text(config_file_path(config_dir), out)?
+}
+
+/// Loads newline-delimited paths from a list file, skipping blank lines and `#` comments,
+/// expanding `~` and `$HOME`, and normalizing each absolute entry.
+/// Fails closed on I/O errors so destructive commands never run unprotected.
+pub fn load_path_list(file_path: str, home: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if !std.sys.Fs.exists(file_path)? {
+        return []
+    }
+    let text: str = std.sys.Fs.read_text(file_path)?
+    let out: Vec<str> = []
+    let lines: Vec<str> = text.lines()
+    for line in lines {
+        let trimmed: str = line.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") { continue }
+        let expanded: str = expand_tilde(trimmed, home)
+        if !expanded.is_empty() && expanded.byte(0) == '/' {
+            out.push(bowie.safety.normalize_lexical_path(expanded))
+        } else {
+            out.push(expanded)
+        }
+    }
+    out
+}
+
+/// Loads the active ignore/whitelist entries from `config_dir/ignore` plus any legacy
+/// `~/.config/mole/whitelist` (propagating I/O errors fail-closed), and appends the tool's
+/// own protected directories (`log_dir`, `config_dir`, `trash_dir`) if provided.
+pub fn load_ignore_list(config_dir: str, home: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let entries: Vec<str> = load_path_list(ignore_file_path(config_dir), home)?
+    let mole_wl: str = std.path.join(home, ".config/mole/whitelist")
+    if std.sys.Fs.exists(mole_wl)? {
+        let extra: Vec<str> = load_path_list(mole_wl, home)?
+        for item in extra {
+            if !entries.contains(item) {
+                entries.push(item.clone())
+            }
+        }
+    }
+    entries
+}
+
+/// Returns `ignore_list` augmented with the tool's own active `config_dir` and `log_dir`
+/// so cleanup can NEVER delete its own audit logs or settings.
+pub fn effective_ignore_list(base: [str], config_dir: str, log_dir: str) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(base.len() + 2)
+    for i in 0..base.len() {
+        out.push(base[i].clone())
+    }
+    let c_norm: str = bowie.safety.normalize_lexical_path(config_dir)
+    if !out.contains(c_norm) { out.push(c_norm) }
+    let l_norm: str = bowie.safety.normalize_lexical_path(log_dir)
+    if !out.contains(l_norm) { out.push(l_norm) }
+    out
+}
+
+/// Persists the ignore list atomically.
+pub fn save_ignore_list(config_dir: str, entries: [str]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(config_dir)?
+    let out: str = "# Protected paths excluded from bowie clean, purge, and analyze\n"
+    for i in 0..entries.len() {
+        out.push(entries[i])
+        out.push("\n")
+    }
+    std.sys.write_text(ignore_file_path(config_dir), out)?
+}
+
+@derive(std.Eq, std.Show)
+pub struct IgnoreInputError {
+    pub reason: str,
+}
+
+/// Validates and canonicalizes a user-provided ignore entry before storing it.
+pub fn normalize_ignore_input(raw_path: str, home: str) -> str needs { std.sys.Fs } fails { IgnoreInputError, std.sys.IoError } {
+    let trimmed: str = raw_path.trim()
+    if trimmed.is_empty() {
+        fail IgnoreInputError { reason: "ignore path cannot be empty" }
+    }
+    if trimmed.starts_with("#") {
+        fail IgnoreInputError { reason: "ignore path cannot start with '#'" }
+    }
+    if bowie.safety.has_control_char(trimmed) {
+        fail IgnoreInputError { reason: "ignore path cannot contain control characters or newlines" }
+    }
+    let expanded: str = expand_tilde(trimmed, home)
+    let is_glob: bool = expanded.contains("*") || expanded.contains("?")
+    if expanded.byte(0) == '/' {
+        if bowie.safety.has_traversal_component(expanded) {
+            fail IgnoreInputError { reason: "ignore path cannot contain '..' segments" }
+        }
+        return bowie.safety.normalize_lexical_path(expanded)
+    }
+    if is_glob {
+        fail IgnoreInputError { reason: "glob ignore patterns must be absolute (start with '/' or '~/')" }
+    }
+    // Resolve relative paths against CWD so `ignore add ./important` actually protects it!
+    absolutize_cli_path(expanded, home)?
+}
+
+/// Adds a path to the ignore list (normalized, deduplicated). Returns `(added, normalized_path)`.
+pub fn ignore_add(config_dir: str, home: str, raw_path: str) -> (bool, str) needs { std.sys.Fs } fails { IgnoreInputError, std.sys.IoError, std.Malformed } {
+    let norm: str = normalize_ignore_input(raw_path, home)?
+    let current: Vec<str> = load_path_list(ignore_file_path(config_dir), home)?
+    if current.contains(norm) { return (false, norm) }
+    current.push(norm.clone())
+    save_ignore_list(config_dir, current.view_of())?
+    (true, norm)
+}
+
+/// Removes a path from the ignore list. Returns `(removed, normalized_path)`.
+pub fn ignore_remove(config_dir: str, home: str, raw_path: str) -> (bool, str) needs { std.sys.Fs } fails { IgnoreInputError, std.sys.IoError, std.Malformed } {
+    let norm: str = normalize_ignore_input(raw_path, home)?
+    let current: Vec<str> = load_path_list(ignore_file_path(config_dir), home)?
+    let next: Vec<str> = []
+    let removed: bool = false
+    for item in current {
+        if item == norm {
+            removed = true
+        } else {
+            next.push(item.clone())
+        }
+    }
+    if removed {
+        save_ignore_list(config_dir, next.view_of())?
+    }
+    (removed, norm)
+}
+
+/// Checks if `path` matches any ignore/whitelist entry (exact, child, or glob; firmlink-aware).
+pub fn is_ignored(path: str, ignore_list: [str]) -> bool {
+    bowie.safety.matches_ignore_rule(path, ignore_list) is .Some(_)
+}

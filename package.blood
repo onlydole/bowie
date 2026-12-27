@@ -1,0 +1,9 @@
+/// `bowie`: fast, memory-safe, capability-checked system cleaner, artifact purger,
+/// disk analyzer, and live health monitor written in pure Blood.
+/// Combines and supersedes MacPaw/cleanmymac-cli and tw93/Mole with compile-time
+/// path validation, zero external runtime dependencies, and deterministic testing.
+Package {
+    name: "bowie"
+    src: "src"
+    entry: "bowie.main"
+}

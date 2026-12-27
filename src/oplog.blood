@@ -1,0 +1,230 @@
+/// Structured operation and deletion audit log (`operations.jsonl`).
+/// - Owner-only permissions (`0700` dir, `0600` log file on POSIX)
+/// - Lossy per-line UTF-8 decoding (one corrupt line never breaks `history`)
+/// - Saturating byte counters (never overflows on crafted/corrupt logs)
+/// - Warns once to stderr with the exact log path if unwritable
+namespace bowie
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct OpRecord {
+    pub run_id: str,
+    pub command: str,
+    pub timestamp: str,
+    pub action: str,
+    pub path: str,
+    pub bytes: u64 = 0,
+    pub dest: str = "",
+    pub reason: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct HistorySession {
+    pub run_id: str,
+    pub command: str,
+    pub started_at: str,
+    pub ended_at: str,
+    pub removed: u64 = 0,
+    pub trashed: u64 = 0,
+    pub skipped: u64 = 0,
+    pub failed: u64 = 0,
+    pub dry_run: u64 = 0,
+    pub rebuilt: u64 = 0,
+    pub total_bytes: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct HistoryReport {
+    pub log_path: str,
+    pub sessions: Vec<HistorySession>,
+    pub recent_records: Vec<OpRecord>,
+    pub skipped_corrupt_lines: u64 = 0,
+}
+
+/// Session configuration for [[OpLogger.start]].
+@derive(std.Eq, std.Show, Copy)
+pub struct OpLogMode {
+    pub dry_run: bool = false,
+    pub enabled: bool = true,
+}
+
+/// Active session logger; caches directory creation and warns at most once on I/O failure.
+pub struct OpLogger {
+    pub log_path: str,
+    pub run_id: str,
+    pub command: str,
+    pub enabled: bool,
+    pub warned: bool = false,
+    pub dir_ready: bool = false,
+}
+
+pub fn oplog_file_path(log_dir: str) -> str {
+    std.path.join(log_dir, "operations.jsonl")
+}
+
+/// Returns whether operation logging is enabled (disabled by `BOWIE_NO_OPLOG=1` or `MO_NO_OPLOG=1`).
+pub fn is_oplog_enabled(cfg: BowieConfig) -> bool needs { std.sys.Env } {
+    if !cfg.operation_log_enabled { return false }
+    if std.sys.Env.var("BOWIE_NO_OPLOG") is .Some(v) {
+        if v == "1" || v == "true" { return false }
+    }
+    if std.sys.Env.var("MO_NO_OPLOG") is .Some(v) {
+        if v == "1" || v == "true" { return false }
+    }
+    true
+}
+
+/// Creates a new `OpLogger` for a command session (dry-run commands are tagged `<cmd>-dry-run`).
+/// Uses nanosecond monotonic + wall timestamps so back-to-back menu commands never collide.
+pub fn OpLogger.start(
+    log_dir: str,
+    base_command: str,
+    mode: OpLogMode,
+    pid: u32,
+) -> OpLogger needs { std.sys.Clock } {
+    let wall: std.time.Timestamp = std.sys.Clock.wall()
+    let mono: u64 = std.sys.Clock.now()
+    let secs: i64 = wall.ns / 1_000_000_000i64
+    let run_id: str = "run-${secs}-${pid}-${mono}"
+    let command: str = if mode.dry_run { "${base_command}-dry-run" } else { base_command.clone() }
+    OpLogger {
+        log_path: oplog_file_path(log_dir),
+        run_id,
+        command,
+        enabled: mode.enabled,
+        warned: false,
+        dir_ready: false,
+    }
+}
+
+/// Appends one JSONL record to `log_path` with `0600` permissions. Warns once on failure.
+pub fn OpLogger.record(
+    mut logger: OpLogger,
+    action: str,
+    path: str,
+    bytes: u64,
+    dest: str,
+    reason: str,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if !logger.enabled { return }
+    let wall: std.time.Timestamp = std.sys.Clock.wall()
+    let ts: str = format_utc_rfc3339(wall.ns / 1_000_000_000i64)
+    let rec: OpRecord = OpRecord {
+        run_id: logger.run_id.clone(),
+        command: logger.command.clone(),
+        timestamp: ts,
+        action: action.clone(),
+        path: sanitize_terminal_text(path),
+        bytes,
+        dest: sanitize_terminal_text(dest),
+        reason: sanitize_terminal_text(reason),
+    }
+    let line: str = std.json.encode<OpRecord>(rec)
+    line.push("\n")
+    try {
+        if !logger.dir_ready {
+            let dir: str = path_dirname(logger.log_path)
+            std.sys.Fs.make_dir_all(dir)?
+            logger.dir_ready = true
+        }
+        let fd: std.os.Fd = std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(logger.log_path),
+            std.sys.OpenHow.Append,
+            384u32,
+        )?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, line)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if !logger.warned {
+                logger.warned = true
+                std.sys.Stdio.eprintln("bowie: warning: could not write operation log '${sanitize_terminal_text(logger.log_path)}': ${kind.message()}")
+            }
+        },
+    }
+}
+
+/// Loads and aggregates the operation log into sessions (most recent first, up to `limit`).
+/// Uses lossy UTF-8 decoding per line so a single torn byte never breaks history.
+pub fn load_history(log_dir: str, limit: u64) -> HistoryReport needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p: str = oplog_file_path(log_dir)
+    let eff_limit: u64 = if limit == 0 { 20 } else if limit > 200 { 200 } else { limit }
+    if !std.sys.Fs.exists(p)? {
+        return HistoryReport { log_path: p, sessions: [], recent_records: [], skipped_corrupt_lines: 0 }
+    }
+    let raw_bytes: Vec<u8> = std.sys.Fs.read(p)?
+    let text: str = std.text.from_utf8_lossy(raw_bytes)
+    let all_records: Vec<OpRecord> = []
+    let skipped_corrupt: u64 = 0
+    let lines: Vec<str> = text.lines()
+    for line in lines {
+        let trimmed: str = line.trim()
+        if trimmed.is_empty() { continue }
+        if (try std.json.decode<OpRecord>(trimmed)).ok() is .Some(rec) {
+            all_records.push(move rec)
+        } else {
+            skipped_corrupt = std.u64.saturating_add(skipped_corrupt, 1)
+        }
+    }
+
+    // Group records by run_id while preserving order.
+    let session_index: Map<str, u64> = Map.new()
+    let sessions: Vec<HistorySession> = []
+    for i in 0..all_records.len() {
+        let r: view OpRecord = all_records[i]
+        if session_index.lookup(r.run_id) is .Some(idx) {
+            sessions[idx].ended_at = r.timestamp.clone()
+            apply_record_to_session(mut sessions[idx], r)
+        } else {
+            let idx: u64 = sessions.len()
+            let s: HistorySession = HistorySession {
+                run_id: r.run_id.clone(),
+                command: r.command.clone(),
+                started_at: r.timestamp.clone(),
+                ended_at: r.timestamp.clone(),
+            }
+            apply_record_to_session(mut s, r)
+            session_index.insert(s.run_id.clone(), idx)
+            sessions.push(move s)
+        }
+    }
+
+    let out_sessions: Vec<HistorySession> = []
+    let s_count: u64 = sessions.len()
+    let take_s: u64 = if s_count > eff_limit { eff_limit } else { s_count }
+    for k in 0..take_s {
+        out_sessions.push(sessions[s_count - 1 - k].clone())
+    }
+
+    let out_records: Vec<OpRecord> = []
+    let r_count: u64 = all_records.len()
+    let take_r: u64 = if r_count > eff_limit * 2 { eff_limit * 2 } else { r_count }
+    for k in 0..take_r {
+        out_records.push(all_records[r_count - 1 - k].clone())
+    }
+
+    HistoryReport {
+        log_path: p,
+        sessions: out_sessions,
+        recent_records: out_records,
+        skipped_corrupt_lines: skipped_corrupt,
+    }
+}
+
+priv fn apply_record_to_session(mut s: HistorySession, r: view OpRecord) {
+    if r.action == "REMOVED" {
+        s.removed = std.u64.saturating_add(s.removed, 1)
+        s.total_bytes = std.u64.saturating_add(s.total_bytes, r.bytes)
+    } else if r.action == "TRASHED" {
+        s.trashed = std.u64.saturating_add(s.trashed, 1)
+        s.total_bytes = std.u64.saturating_add(s.total_bytes, r.bytes)
+    } else if r.action == "SKIPPED" {
+        s.skipped = std.u64.saturating_add(s.skipped, 1)
+    } else if r.action == "FAILED" {
+        s.failed = std.u64.saturating_add(s.failed, 1)
+    } else if r.action == "DRY_RUN" {
+        s.dry_run = std.u64.saturating_add(s.dry_run, 1)
+        s.total_bytes = std.u64.saturating_add(s.total_bytes, r.bytes)
+    } else if r.action == "REBUILT" {
+        s.rebuilt = std.u64.saturating_add(s.rebuilt, 1)
+    }
+}

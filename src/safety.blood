@@ -1,0 +1,1235 @@
+/// Compile-time sealed safety boundary for all destructive operations in `bowie`.
+///
+/// Key guarantee: `ValidatedPath` and `ValidatedContainer` have private fields sealed to
+/// `namespace bowie.safety`. No module outside `bowie.safety` can construct them or invoke
+/// `execute_delete` without passing all 6 validation layers.
+namespace bowie.safety
+
+/// Sealed proof that a deletion target passed all 6 layers of validation.
+@derive(std.Eq, std.Show)
+pub struct ValidatedPath {
+    priv raw: str,
+    priv normalized: str,
+    priv resolved: str,
+    priv expected_parent: str,
+}
+
+pub fn ValidatedPath.raw(p: ValidatedPath) -> str { p.raw.clone() }
+pub fn ValidatedPath.normalized(p: ValidatedPath) -> str { p.normalized.clone() }
+pub fn ValidatedPath.resolved(p: ValidatedPath) -> str { p.resolved.clone() }
+
+/// Sealed proof that a contents-only container directory (e.g. `~/Library/Caches`) is a
+/// real directory (not a symlink) inside the expected root.
+@derive(std.Eq, std.Show)
+pub struct ValidatedContainer {
+    priv path: str,
+    priv resolved: str,
+}
+
+pub fn ValidatedContainer.resolved(c: ValidatedContainer) -> str { c.resolved.clone() }
+
+/// Exact refusal cause returned by the safety validator. Every refusal states one
+/// factual cause so diagnostics and operation logs stay actionable and machine-readable.
+@derive(std.Eq, std.Show, Copy)
+pub enum RefusalKind {
+    EmptyPath,
+    RelativePath,
+    ControlChar,
+    PathTraversal,
+    ProtectedSystemPath,
+    ProtectedRootPath,
+    ProtectedAppData,
+    EndpointSecuritySensor,
+    ProtectedUserState,
+    SymlinkEscape,
+    AncestorSymlinkEscape,
+    Whitelisted,
+    WhitelistedDescendant,
+    IdentityChanged,
+    CrossDeviceMount,
+}
+
+@derive(std.Eq, std.Show)
+pub struct SafetyRefusal {
+    pub kind: RefusalKind,
+    pub path: str,
+    pub reason: str,
+}
+
+pub fn SafetyRefusal.code(r: SafetyRefusal) -> str {
+    match r.kind {
+        .EmptyPath => "empty_path",
+        .RelativePath => "relative_path",
+        .ControlChar => "control_char",
+        .PathTraversal => "path_traversal",
+        .ProtectedSystemPath => "protected_system_path",
+        .ProtectedRootPath => "protected_root_path",
+        .ProtectedAppData => "protected_app_data",
+        .EndpointSecuritySensor => "endpoint_security_sensor",
+        .ProtectedUserState => "protected_user_state",
+        .SymlinkEscape => "symlink_escape",
+        .AncestorSymlinkEscape => "ancestor_symlink_escape",
+        .Whitelisted => "whitelisted",
+        .WhitelistedDescendant => "whitelisted_descendant",
+        .IdentityChanged => "identity_changed",
+        .CrossDeviceMount => "cross_device_mount",
+    }
+}
+
+/// Formats a refusal as `<reason_code>: <sanitized explanation>` for logs and UI.
+pub fn SafetyRefusal.format(r: SafetyRefusal) -> str {
+    "${r.code()}: ${bowie.sanitize_terminal_text(r.reason)}"
+}
+
+/// How an approved deletion executes.
+@derive(std.Eq, std.Show, Copy)
+pub enum DeleteMode {
+    DryRun,
+    Trash,
+    Permanent,
+}
+
+/// Outcome of an `execute_delete` call.
+@derive(std.Eq, std.Show)
+pub struct DeleteOutcome {
+    pub path: str,
+    pub action: str,
+    pub dest: str = "",
+    pub bytes_freed: u64 = 0,
+}
+
+// ============================================================================
+// Unified protection tables (single source of truth for EDR/MDM/System/Data)
+// ============================================================================
+
+/// Apple-developed apps users install from App Store / developer portal that CAN be uninstalled.
+/// Everything else under `com.apple.*` is protected from uninstallation.
+pub const APPLE_UNINSTALLABLE_APPS: [str; 11] = [
+    "com.apple.dt.*",
+    "com.apple.FinalCut*",
+    "com.apple.Motion",
+    "com.apple.Compressor",
+    "com.apple.logic*",
+    "com.apple.garageband*",
+    "com.apple.iMovie",
+    "com.apple.iWork.*",
+    "com.apple.MainStage*",
+    "com.apple.server.*",
+    "com.apple.Playgrounds",
+]
+
+/// Non-`com.apple.*` critical legacy identifiers protected from uninstallation.
+pub const LEGACY_CRITICAL_BUNDLES: [str; 14] = [
+    "loginwindow",
+    "dock",
+    "systempreferences",
+    "finder",
+    "safari",
+    "backgroundtaskmanagementagent",
+    "keychain*",
+    "security*",
+    "bluetooth*",
+    "wifi*",
+    "tcc",
+    "universalaccess*",
+    "hitoolbox*",
+    "globalpreferences",
+]
+
+/// Single unified table of EDR / MDM / antivirus vendors: protects BOTH uninstallation
+/// (must use vendor official uninstaller) AND cache/container tamper protection.
+@derive(std.Eq, std.Show)
+pub struct SecurityVendorRule {
+    pub vendor: str,
+    pub bundle_prefix: str,
+    pub name_fragment: str,
+}
+
+pub const SECURITY_VENDOR_RULES: [SecurityVendorRule; 18] = [
+    SecurityVendorRule { vendor: "ESET", bundle_prefix: "com.eset.", name_fragment: "eset endpoint" },
+    SecurityVendorRule { vendor: "Jamf", bundle_prefix: "com.jamf.", name_fragment: "jamf" },
+    SecurityVendorRule { vendor: "Jamf", bundle_prefix: "com.jamfsoftware.", name_fragment: "jamf" },
+    SecurityVendorRule { vendor: "CrowdStrike", bundle_prefix: "com.crowdstrike.", name_fragment: "falcon" },
+    SecurityVendorRule { vendor: "SentinelOne", bundle_prefix: "com.sentinelone.", name_fragment: "sentinelone" },
+    SecurityVendorRule { vendor: "SentinelOne", bundle_prefix: "com.sentinel-labs.", name_fragment: "sentinel agent" },
+    SecurityVendorRule { vendor: "GlobalProtect", bundle_prefix: "com.paloaltonetworks.", name_fragment: "globalprotect" },
+    SecurityVendorRule { vendor: "Cisco", bundle_prefix: "com.cisco.anyconnect", name_fragment: "cisco anyconnect" },
+    SecurityVendorRule { vendor: "Cisco", bundle_prefix: "com.cisco.secureclient", name_fragment: "cisco secure client" },
+    SecurityVendorRule { vendor: "Alibaba Cloud Security", bundle_prefix: "com.alibaba.security.", name_fragment: "" },
+    SecurityVendorRule { vendor: "Adobe Genuine Service", bundle_prefix: "com.adobe.gcclient", name_fragment: "adobe genuine service" },
+    SecurityVendorRule { vendor: "Avast", bundle_prefix: "com.avast.", name_fragment: "avast" },
+    SecurityVendorRule { vendor: "AVG", bundle_prefix: "com.avg.", name_fragment: "avg antivirus" },
+    SecurityVendorRule { vendor: "Malwarebytes", bundle_prefix: "com.malwarebytes.", name_fragment: "malwarebytes" },
+    SecurityVendorRule { vendor: "TeamViewer", bundle_prefix: "com.teamviewer.", name_fragment: "teamviewer" },
+    SecurityVendorRule { vendor: "Bitdefender", bundle_prefix: "com.bitdefender.antivirusformac", name_fragment: "bitdefender" },
+    SecurityVendorRule { vendor: "Kaspersky", bundle_prefix: "com.kaspersky.", name_fragment: "kaspersky" },
+    SecurityVendorRule { vendor: "Norton", bundle_prefix: "com.symantec.", name_fragment: "norton" },
+]
+
+/// Third-party apps with sensitive state protected during automatic cleanup.
+pub const DATA_PROTECTED_BUNDLES: [str; 32] = [
+    "com.1password.*",
+    "com.agilebits.*",
+    "com.lastpass.*",
+    "com.dashlane.*",
+    "com.bitwarden.*",
+    "com.keepassx.*",
+    "org.keepassx.*",
+    "org.keepassxc.*",
+    "com.macpaw.*",
+    "com.nektony.*",
+    "com.freemacsoft.AppCleaner",
+    "com.daisydiskapp.*",
+    "com.omnigroup.omnidisksweeper",
+    "com.tencent.inputmethod.QQInput",
+    "com.sogou.inputmethod.*",
+    "com.baidu.inputmethod.*",
+    "com.googlecode.rimeime.*",
+    "im.rime.*",
+    "*.inputmethod",
+    "*.InputMethod",
+    "com.tailscale.*",
+    "com.wireguard.*",
+    "com.mullvad.*",
+    "com.protonvpn.*",
+    "org.gpgtools.*",
+    "com.yubico.*",
+    "com.authy.*",
+    "CloudKit*",
+    "com.apple.CloudKit*",
+    "JetBrains",
+    "kitty",
+    "com.jetbrains.*",
+]
+
+/// Returns the vendor name if an app must be removed by its official uninstaller.
+pub fn official_uninstaller_vendor(bundle_id: str, app_name: str) -> Option<str> {
+    let bid_low: str = bowie.ascii_lower(bundle_id)
+    let name_low: str = bowie.ascii_lower(app_name)
+    for i in 0..SECURITY_VENDOR_RULES.len() {
+        let r: SecurityVendorRule = SECURITY_VENDOR_RULES[i]
+        if !r.bundle_prefix.is_empty() && bid_low.starts_with(r.bundle_prefix) {
+            return .Some(r.vendor)
+        }
+        if !r.name_fragment.is_empty() && name_low.contains(r.name_fragment) {
+            return .Some(r.vendor)
+        }
+    }
+    .None
+}
+
+/// Returns true if a bundle ID is protected from uninstallation.
+/// Fails CLOSED on empty bundle IDs, matches case-insensitively, allows only explicitly listed
+/// user-installed Apple apps (`APPLE_UNINSTALLABLE_APPS`), and blocks all other `com.apple.*`.
+pub fn is_protected_from_uninstall(bundle_id: str) -> bool {
+    let trimmed: str = bundle_id.trim()
+    if trimmed.is_empty() { return true }
+    let low: str = bowie.ascii_lower(trimmed)
+    for i in 0..APPLE_UNINSTALLABLE_APPS.len() {
+        if bowie.glob_match_ci(APPLE_UNINSTALLABLE_APPS[i], low) {
+            return false
+        }
+    }
+    if low.starts_with("com.apple.") {
+        return true
+    }
+    for i in 0..LEGACY_CRITICAL_BUNDLES.len() {
+        if bowie.glob_match_ci(LEGACY_CRITICAL_BUNDLES[i], low) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates that a bundle identifier is structurally well-formed (`[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+`).
+/// Rejects `.`, `..`, `/`, whitespace, and single-segment strings so untrusted `Info.plist`
+/// values can never collapse a Library path to its root.
+pub fn is_valid_bundle_id(bundle_id: str) -> bool {
+    if bundle_id.len() < 3 || bundle_id.len() > 255 { return false }
+    let seg_len: u64 = 0
+    let dots: u64 = 0
+    for i in 0..bundle_id.len() {
+        let b: u8 = bundle_id.byte(i)
+        if b == '.' {
+            if seg_len == 0 { return false }
+            dots += 1
+            seg_len = 0
+        } else if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '-' || b == '_'
+        {
+            seg_len += 1
+        } else {
+            return false
+        }
+    }
+    dots >= 1 && seg_len > 0
+}
+
+/// Returns true if a bundle ID's caches/data are protected during automatic cleanup.
+pub fn is_data_protected_bundle(bundle_id: str) -> bool {
+    if bundle_id.is_empty() { return false }
+    let low: str = bowie.ascii_lower(bundle_id)
+    for i in 0..SECURITY_VENDOR_RULES.len() {
+        let pref: str = SECURITY_VENDOR_RULES[i].bundle_prefix
+        if !pref.is_empty() && low.starts_with(pref) {
+            return true
+        }
+    }
+    if low.starts_with("com.apple.") {
+        return true
+    }
+    for i in 0..DATA_PROTECTED_BUNDLES.len() {
+        if bowie.glob_match_ci(DATA_PROTECTED_BUNDLES[i], bundle_id) {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether a path touches an endpoint-security / AV / MDM vendor container or cache.
+pub fn is_endpoint_security_path(path: str) -> bool {
+    let low: str = bowie.ascii_lower(path)
+    for i in 0..SECURITY_VENDOR_RULES.len() {
+        let pref: str = SECURITY_VENDOR_RULES[i].bundle_prefix
+        if !pref.is_empty() && low.contains(pref) {
+            return true
+        }
+    }
+    if low == "/usr/local/jamf" || low.starts_with("/usr/local/jamf/") {
+        return true
+    }
+    false
+}
+
+// ============================================================================
+// Pure lexical normalization and 6-layer path validation
+// ============================================================================
+
+/// Collapses repeated slashes, trailing slashes, and `.` segments on an absolute POSIX path
+/// without resolving `..` (`..` is explicitly rejected before normalization).
+pub fn normalize_lexical_path(raw: str) -> str {
+    let segs: Vec<str> = []
+    let i: u64 = 0
+    let n: u64 = raw.len()
+    while i < n {
+        while i < n && raw.byte(i) == '/' { i += 1 }
+        if i >= n { break }
+        let start: u64 = i
+        while i < n && raw.byte(i) != '/' { i += 1 }
+        let seg: view str = raw[start..i]
+        if seg == "." { continue }
+        segs.push(seg.to_owned())
+    }
+    if segs.is_empty() { return "/" }
+    let out: str = ""
+    for s in segs {
+        out.push("/")
+        out.push(s)
+    }
+    out
+}
+
+/// Checks whether `raw` contains a full `..` path component (rejects `/foo/../bar`, `/..`,
+/// `../bar`, `foo/..`, while allowing legitimate names like `name..files`).
+pub fn has_traversal_component(raw: str) -> bool {
+    let i: u64 = 0
+    let n: u64 = raw.len()
+    while i < n {
+        while i < n && raw.byte(i) == '/' { i += 1 }
+        if i >= n { break }
+        let start: u64 = i
+        while i < n && raw.byte(i) != '/' { i += 1 }
+        if i - start == 2 && raw.byte(start) == '.' && raw.byte(start + 1) == '.' {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether `raw` contains any ASCII control character (`0x00..=0x1F` or `0x7F`).
+pub fn has_control_char(raw: str) -> bool {
+    for i in 0..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 { return true }
+    }
+    false
+}
+
+/// Maps macOS APFS Data volume firmlinked paths (`/System/Volumes/Data/Users/...`) back
+/// to their root-equivalent path so Data-volume aliases receive the exact same policy verdict,
+/// while unmapped Data-volume paths (`.Spotlight-V100`, `.fseventsd`, `/System/Volumes/Data/System`)
+/// remain denied inside `/System`.
+pub fn unwrap_data_volume_firmlink(norm_low: str) -> str {
+    let prefix: str = "/system/volumes/data/"
+    if !norm_low.starts_with(prefix) { return norm_low.clone() }
+    let rest: str = norm_low[prefix.len()..].clone()
+    let mapped_roots: [str; 8] = [
+        "users", "applications", "library", "private", "opt", "usr", "var", "etc",
+    ]
+    for i in 0..mapped_roots.len() {
+        let r: str = mapped_roots[i]
+        let r_slash: str = "${r}/"
+        if rest == r || rest.starts_with(r_slash) {
+            return "/${rest}"
+        }
+    }
+    norm_low.clone()
+}
+
+/// Returns true if `low` is strictly inside `dir_low` (a child, never the bare root itself).
+priv fn is_strict_child(low: str, dir_low: str) -> bool {
+    if dir_low == "/" { return low.len() > 1 && low.byte(0) == '/' }
+    let p: str = "${dir_low}/"
+    low.starts_with(p) && low.len() > p.len()
+}
+
+/// Extracts the literal directory prefix of a glob pattern before the first `*` or `?`.
+priv fn glob_literal_prefix(pattern: str) -> str {
+    let cut: u64 = pattern.len()
+    for i in 0..pattern.len() {
+        let b: u8 = pattern.byte(i)
+        if b == '*' || b == '?' {
+            cut = i
+            break
+        }
+    }
+    if cut == 0 { return "" }
+    let sub: str = pattern[0..cut].clone()
+    if sub == "/" { return "/" }
+    if sub.ends_with("/") {
+        return normalize_lexical_path(sub)
+    }
+    bowie.path_dirname(normalize_lexical_path(sub))
+}
+
+/// Resolves the longest existing ancestor of `path` via `Fs.resolve` and reattaches any
+/// remaining non-existent tail segments (handles macOS `/tmp` -> `/private/tmp`, `/var` -> `/private/var`,
+/// and symlinked `$HOME` roots so ignore/exclusion rules always match canonical paths).
+pub fn canonicalize_existing_prefix(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() || path.byte(0) != '/' { return path.clone() }
+    let has_glob: bool = path.contains("*") || path.contains("?")
+    if has_glob {
+        let cut: u64 = path.len()
+        for i in 0..path.len() {
+            let b: u8 = path.byte(i)
+            if b == '*' || b == '?' {
+                cut = i
+                break
+            }
+        }
+        if cut == 0 { return path.clone() }
+        let lit: str = path[0..cut].clone()
+        let glob_tail: str = path[cut..].clone()
+        let dir_part: str = if lit == "/" {
+            "/"
+        } else if lit.ends_with("/") {
+            normalize_lexical_path(lit)
+        } else {
+            bowie.path_dirname(normalize_lexical_path(lit))
+        }
+        let lit_suffix: str = if lit == "/" || lit.ends_with("/") {
+            ""
+        } else {
+            bowie.path_basename(normalize_lexical_path(lit))
+        }
+        let res_dir: str = canonicalize_existing_prefix(dir_part)
+        let prefix_joined: str = if lit_suffix.is_empty() {
+            if res_dir == "/" { "/" } else { "${res_dir}/" }
+        } else if res_dir == "/" {
+            "/${lit_suffix}"
+        } else {
+            "${res_dir}/${lit_suffix}"
+        }
+        return "${prefix_joined}${glob_tail}"
+    }
+
+    let norm: str = normalize_lexical_path(path)
+    let cur: str = norm.clone()
+    let tail: Vec<str> = []
+    loop {
+        if (try std.sys.Fs.resolve(cur)).ok() is .Some(resolved) {
+            let res: str = normalize_lexical_path(resolved)
+            let idx: u64 = tail.len()
+            while idx > 0 {
+                idx -= 1
+                res = std.path.join(res, tail[idx])
+            }
+            return normalize_lexical_path(res)
+        }
+        if cur == "/" { break }
+        tail.push(bowie.path_basename(cur))
+        cur = bowie.path_dirname(cur)
+    }
+    norm
+}
+
+/// Expands a whitelist so every rule is checked in BOTH its lexical form and its
+/// filesystem-canonicalized form (e.g. `/tmp/...` AND `/private/tmp/...` on macOS).
+pub fn expand_canonical_whitelist(whitelist: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.with_capacity(whitelist.len() * 2)
+    for i in 0..whitelist.len() {
+        let w: str = whitelist[i]
+        out.push(w.clone())
+        let canon: str = canonicalize_existing_prefix(w)
+        if !canon.is_empty() && canon != w {
+            out.push(canon)
+        }
+    }
+    out
+}
+
+/// Shared canonicalized ignore matcher: checks exact match, child-of-rule, or glob match.
+/// Canonicalizes `/System/Volumes/Data/...` firmlinks on BOTH sides.
+pub fn matches_ignore_rule(path: str, whitelist: [str]) -> Option<str> {
+    if path.is_empty() || path.byte(0) != '/' { return .None }
+    let norm: str = normalize_lexical_path(path)
+    let low: str = unwrap_data_volume_firmlink(bowie.ascii_lower(norm))
+    for i in 0..whitelist.len() {
+        let w: str = whitelist[i]
+        if w.is_empty() || w.byte(0) != '/' { continue }
+        let w_norm: str = normalize_lexical_path(w)
+        let w_low: str = unwrap_data_volume_firmlink(bowie.ascii_lower(w_norm))
+        let has_glob: bool = w.contains("*") || w.contains("?")
+        if has_glob {
+            if bowie.glob_match_ci(w_low, low) {
+                return .Some(w.clone())
+            }
+        } else if low == w_low || is_strict_child(low, w_low) {
+            return .Some(w.clone())
+        }
+    }
+    .None
+}
+
+/// Checks whether ANY ignore/whitelist entry sits strictly beneath `path` (prevents deleting
+/// a parent directory from wiping a whitelisted descendant!).
+pub fn matching_ignored_descendant(path: str, whitelist: [str]) -> Option<str> {
+    if path.is_empty() || path.byte(0) != '/' { return .None }
+    let norm: str = normalize_lexical_path(path)
+    let low: str = unwrap_data_volume_firmlink(bowie.ascii_lower(norm))
+    for i in 0..whitelist.len() {
+        let w: str = whitelist[i]
+        if w.is_empty() || w.byte(0) != '/' { continue }
+        let has_glob: bool = w.contains("*") || w.contains("?")
+        if has_glob {
+            let pref: str = glob_literal_prefix(w)
+            if !pref.is_empty() && pref.byte(0) == '/' {
+                let p_low: str = unwrap_data_volume_firmlink(bowie.ascii_lower(pref))
+                if p_low == low || is_strict_child(p_low, low) {
+                    return .Some(w.clone())
+                }
+            }
+        } else {
+            let w_low: str = unwrap_data_volume_firmlink(bowie.ascii_lower(normalize_lexical_path(w)))
+            if is_strict_child(w_low, low) {
+                return .Some(w.clone())
+            }
+        }
+    }
+    .None
+}
+
+/// Checks whether `low` is a bare single-segment child of a mount/user root:
+/// `/users/<name>`, `/home/<name>`, `/volumes/<disk>`, `/mnt/<disk>`, `/media/<disk>`.
+priv fn is_bare_one_level_root(low: str) -> bool {
+    let roots: [str; 5] = ["/users/", "/home/", "/volumes/", "/mnt/", "/media/"]
+    for i in 0..roots.len() {
+        let r: str = roots[i]
+        if low.starts_with(r) {
+            let tail: view str = low[r.len()..]
+            if !tail.is_empty() && !tail.contains("/") {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Checks whether `low` targets a user's sensitive top-level home directory
+/// (`~/Library`, `~/Library/Keychains`, `~/Documents`, `~/Desktop`, `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.config`, `~/Library/Mobile Documents`).
+priv fn check_sensitive_user_dirs(raw: str, low: str) fails { SafetyRefusal } {
+    let home_prefixes: [str; 2] = ["/users/", "/home/"]
+    for i in 0..home_prefixes.len() {
+        let hp: str = home_prefixes[i]
+        if !low.starts_with(hp) { continue }
+        let after_hp: str = low[hp.len()..].clone()
+        let slash_opt: Option<u64> = (try after_hp.find("/")).ok()
+        let Some(slash_idx) = slash_opt else { continue }
+        let rel: str = after_hp[slash_idx + 1..].clone()
+        // Never allow deleting bare top-level user directories themselves.
+        let bare_user_dirs: [str; 12] = [
+            "library",
+            "library/caches",
+            "library/logs",
+            "library/preferences",
+            "library/application support",
+            "library/containers",
+            "library/group containers",
+            "library/webkit",
+            "library/httpstorages",
+            "documents",
+            "desktop",
+            ".config",
+        ]
+        for k in 0..bare_user_dirs.len() {
+            if rel == bare_user_dirs[k] {
+                fail SafetyRefusal {
+                    kind: .ProtectedRootPath,
+                    path: bowie.sanitize_terminal_text(raw),
+                    reason: "protected user directory '~/${bare_user_dirs[k]}' cannot be deleted wholesale",
+                }
+            }
+        }
+        // Sensitive trees (both the directory itself AND any descendant).
+        let secret_trees: [str; 6] = [
+            "library/keychains",
+            "library/mobile documents",
+            ".ssh",
+            ".gnupg",
+            ".aws",
+            ".kube",
+        ]
+        for k in 0..secret_trees.len() {
+            let st: str = secret_trees[k]
+            if rel == st || rel.starts_with("${st}/") {
+                fail SafetyRefusal {
+                    kind: .ProtectedUserState,
+                    path: bowie.sanitize_terminal_text(raw),
+                    reason: "sensitive user credential/cloud tree '~/${st}' is protected",
+                }
+            }
+        }
+    }
+}
+
+/// Checks whether `low` is an explicitly allowed rebuildable subtree beneath an otherwise
+/// denied system prefix (allow-then-deny ordering from Mole's Layer 1).
+priv fn is_explicitly_allowed_system_subtree(low: str) -> bool {
+    if is_strict_child(low, "/private/tmp") { return true }
+    if is_strict_child(low, "/private/var/log") { return true }
+    if is_strict_child(low, "/private/var/folders") { return true }
+    if is_strict_child(low, "/private/var/db/diagnostics") { return true }
+    if low == "/system/library/caches/com.apple.coresymbolicationd/data"
+        || is_strict_child(low, "/system/library/caches/com.apple.coresymbolicationd/data")
+    {
+        return true
+    }
+    false
+}
+
+/// Checks protected user state that automated clean/optimize must never destroy:
+/// live PowerLog `Current*` files, Git config locks, Prometheus TSDB data, shell-history backups,
+/// Poetry virtualenvs, and JetBrains Local History.
+priv fn check_protected_user_state(raw: str, low: str) fails { SafetyRefusal } {
+    if low.contains("/perfpowertelemetry/") {
+        let base: str = bowie.path_basename(low)
+        if base.starts_with("current") || low.ends_with("/perfpowertelemetry") {
+            fail SafetyRefusal {
+                kind: .ProtectedUserState,
+                path: bowie.sanitize_terminal_text(raw),
+                reason: "live PowerLog database must not be deleted or truncated",
+            }
+        }
+    }
+    if low.ends_with("/perfpowertelemetry") {
+        fail SafetyRefusal {
+            kind: .ProtectedUserState,
+            path: bowie.sanitize_terminal_text(raw),
+            reason: "PowerLog telemetry directory contains live Current* databases",
+        }
+    }
+    if low.ends_with("/.gitconfig.lock") || low.ends_with("/.git/config.lock") {
+        fail SafetyRefusal {
+            kind: .ProtectedUserState,
+            path: bowie.sanitize_terminal_text(raw),
+            reason: "active Git configuration transaction lock is protected",
+        }
+    }
+    if low.contains("/prometheus/data") || low.ends_with("/prometheus/wal") {
+        fail SafetyRefusal {
+            kind: .ProtectedUserState,
+            path: bowie.sanitize_terminal_text(raw),
+            reason: "Prometheus time-series data is not regenerable cache",
+        }
+    }
+    if low.ends_with(".zsh_history.bak") || low.ends_with(".bash_history.bak") {
+        fail SafetyRefusal {
+            kind: .ProtectedUserState,
+            path: bowie.sanitize_terminal_text(raw),
+            reason: "shell history backup is protected user state",
+        }
+    }
+    if low.contains("/pypoetry/virtualenvs") || low.ends_with("/pypoetry/virtualenvs") {
+        fail SafetyRefusal {
+            kind: .ProtectedUserState,
+            path: bowie.sanitize_terminal_text(raw),
+            reason: "Poetry virtualenvs are active environments, not regenerable cache",
+        }
+    }
+    if low.contains("/local-history") || low.contains("/jetbrains/") && low.contains("history") {
+        fail SafetyRefusal {
+            kind: .ProtectedUserState,
+            path: bowie.sanitize_terminal_text(raw),
+            reason: "JetBrains Local History is irrecoverable developer data",
+        }
+    }
+    // Credential/secret directories are protected anywhere on disk (not only under /Users or /home).
+    let cred_segs: [str; 5] = ["/.ssh", "/.gnupg", "/.aws", "/.kube", "/keychains"]
+    for i in 0..cred_segs.len() {
+        let cs: str = cred_segs[i]
+        if low.ends_with(cs) || low.contains("${cs}/") {
+            fail SafetyRefusal {
+                kind: .ProtectedUserState,
+                path: bowie.sanitize_terminal_text(raw),
+                reason: "sensitive credential directory '${cs}' is protected",
+            }
+        }
+    }
+}
+
+/// Pure lexical policy check (Layers 1-5) without filesystem I/O.
+/// Enforces:
+/// 1. Non-empty + absolute
+/// 2. No ASCII control chars
+/// 3. No `..` traversal components
+/// 4. APFS case-folding + `/System/Volumes/Data` firmlink unwrapping
+/// 5. EDR/AV sensors, protected user state, ignore list (exact/parent/child/glob!),
+///    bare writable roots, critical OS prefixes, and sensitive user trees.
+pub fn validate_path_lexical(raw: str, whitelist: [str]) -> str fails { SafetyRefusal } {
+    if raw.is_empty() {
+        fail SafetyRefusal {
+            kind: .EmptyPath,
+            path: "",
+            reason: "refused empty deletion path",
+        }
+    }
+    if raw.byte(0) != '/' {
+        fail SafetyRefusal {
+            kind: .RelativePath,
+            path: bowie.sanitize_terminal_text(raw),
+            reason: "deletion path must be absolute (start with '/')",
+        }
+    }
+    if has_control_char(raw) {
+        fail SafetyRefusal {
+            kind: .ControlChar,
+            path: bowie.sanitize_terminal_text(raw),
+            reason: "deletion path contains ASCII control characters",
+        }
+    }
+    if has_traversal_component(raw) {
+        fail SafetyRefusal {
+            kind: .PathTraversal,
+            path: bowie.sanitize_terminal_text(raw),
+            reason: "deletion path contains '..' traversal segment",
+        }
+    }
+    let norm: str = normalize_lexical_path(raw)
+    let low_raw: str = bowie.ascii_lower(norm)
+    let low: str = unwrap_data_volume_firmlink(low_raw)
+
+    // Endpoint-security / EDR / MDM / AV sensors are ALWAYS protected, even under /private/var/folders.
+    if is_endpoint_security_path(low) {
+        fail SafetyRefusal {
+            kind: .EndpointSecuritySensor,
+            path: bowie.sanitize_terminal_text(raw),
+            reason: "endpoint-security / EDR sensor cache is protected against tamper",
+        }
+    }
+
+    // Protected user/telemetry state.
+    check_protected_user_state(raw, low)?
+
+    // User ignore/whitelist check (exact, child, glob) AND descendant check!
+    if matches_ignore_rule(norm, whitelist) is .Some(rule) {
+        fail SafetyRefusal {
+            kind: .Whitelisted,
+            path: bowie.sanitize_terminal_text(raw),
+            reason: "path is protected by user ignore list (${bowie.sanitize_terminal_text(rule)})",
+        }
+    }
+    if matching_ignored_descendant(norm, whitelist) is .Some(rule) {
+        fail SafetyRefusal {
+            kind: .WhitelistedDescendant,
+            path: bowie.sanitize_terminal_text(raw),
+            reason: "directory contains protected ignore-list descendant (${bowie.sanitize_terminal_text(rule)})",
+        }
+    }
+
+    // Bare root and bare writable roots (blocks empty-variable collapse "$dir/$name").
+    let bare_roots: [str; 25] = [
+        "/",
+        "/applications",
+        "/library",
+        "/library/application support",
+        "/library/caches",
+        "/library/preferences",
+        "/library/logs",
+        "/volumes",
+        "/opt",
+        "/opt/homebrew",
+        "/usr/local",
+        "/usr/share",
+        "/usr/libexec",
+        "/var/root",
+        "/private/var/root",
+        "/users",
+        "/users/shared",
+        "/users/guest",
+        "/home",
+        "/root",
+        "/tmp",
+        "/private/tmp",
+        "/mnt",
+        "/media",
+        "/srv",
+    ]
+    for i in 0..bare_roots.len() {
+        if low == bare_roots[i] {
+            fail SafetyRefusal {
+                kind: .ProtectedRootPath,
+                path: bowie.sanitize_terminal_text(raw),
+                reason: "bare top-level root '${bowie.sanitize_terminal_text(norm)}' cannot be deleted",
+            }
+        }
+    }
+    if is_bare_one_level_root(low) {
+        fail SafetyRefusal {
+            kind: .ProtectedRootPath,
+            path: bowie.sanitize_terminal_text(raw),
+            reason: "bare user home or mount root '${bowie.sanitize_terminal_text(norm)}' cannot be deleted",
+        }
+    }
+
+    // Protect sensitive per-user home subtrees (`~/Library`, `~/.ssh`, `~/Documents`, etc.).
+    check_sensitive_user_dirs(raw, low)?
+
+    // Explicitly allowed rebuildable subtrees under /private or /System/Library/Caches.
+    if is_explicitly_allowed_system_subtree(low) {
+        return norm
+    }
+
+    // Critical OS prefixes (deny-list).
+    let denied_prefixes: [str; 22] = [
+        "/bin",
+        "/sbin",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/boot",
+        "/etc",
+        "/private",
+        "/system",
+        "/library/apple",
+        "/library/extensions",
+        "/library/keychains",
+        "/library/launchdaemons",
+        "/var/db",
+        "/var/lib",
+        "/var/run",
+        "/var/log",
+        "/run",
+        "/nix",
+        "/root",
+        "/lib",
+        "/lib64",
+    ]
+    for i in 0..denied_prefixes.len() {
+        let p: str = denied_prefixes[i]
+        if low == p || is_strict_child(low, p) {
+            fail SafetyRefusal {
+                kind: .ProtectedSystemPath,
+                path: bowie.sanitize_terminal_text(raw),
+                reason: "critical OS path under '${p}' is protected",
+            }
+        }
+    }
+
+    if low == "/var" {
+        fail SafetyRefusal {
+            kind: .ProtectedSystemPath,
+            path: bowie.sanitize_terminal_text(raw),
+            reason: "critical OS directory '/var' is protected",
+        }
+    }
+
+    // `/usr` is protected except strict children under `/usr/local`.
+    if low == "/usr" || (is_strict_child(low, "/usr") && !is_strict_child(low, "/usr/local")) {
+        fail SafetyRefusal {
+            kind: .ProtectedSystemPath,
+            path: bowie.sanitize_terminal_text(raw),
+            reason: "system directory under '/usr' is protected (only /usr/local/* allowed)",
+        }
+    }
+
+    // Protect core system apps under /Applications too (Safari.app, Finder.app).
+    if low == "/applications/safari.app" || is_strict_child(low, "/applications/safari.app")
+        || low == "/applications/finder.app" || is_strict_child(low, "/applications/finder.app")
+    {
+        fail SafetyRefusal {
+            kind: .ProtectedAppData,
+            path: bowie.sanitize_terminal_text(raw),
+            reason: "core macOS application bundle is protected",
+        }
+    }
+
+    norm
+}
+
+/// Validates a contents-only container directory (such as `~/Library/Caches` or `~/.Trash`)
+/// without invoking `validate_path_lexical`'s descendant-whitelist refusal on the container itself
+/// (each child inside the container will still pass full `validate_path` before removal!).
+/// Strictly refuses symlinked containers and containers whose canonical path escapes `$HOME`.
+pub fn validate_container(
+    container_path: str,
+    home: str,
+    whitelist: [str],
+) -> ValidatedContainer needs { std.sys.Fs } fails { SafetyRefusal } {
+    if container_path.is_empty() || container_path.byte(0) != '/' {
+        fail SafetyRefusal {
+            kind: .RelativePath,
+            path: bowie.sanitize_terminal_text(container_path),
+            reason: "cleanup container path must be absolute",
+        }
+    }
+    if has_control_char(container_path) || has_traversal_component(container_path) {
+        fail SafetyRefusal {
+            kind: .PathTraversal,
+            path: bowie.sanitize_terminal_text(container_path),
+            reason: "cleanup container path contains unsafe characters or traversal",
+        }
+    }
+    let eff_wl: Vec<str> = expand_canonical_whitelist(whitelist)
+    let norm: str = normalize_lexical_path(container_path)
+    if matches_ignore_rule(norm, eff_wl.view_of()) is .Some(rule) {
+        fail SafetyRefusal {
+            kind: .Whitelisted,
+            path: bowie.sanitize_terminal_text(container_path),
+            reason: "cleanup container is protected by user ignore list (${bowie.sanitize_terminal_text(rule)})",
+        }
+    }
+    let st: std.sys.Stat = try { std.sys.Fs.stat(norm)? } catch {
+        std.sys.IoError { kind, .. } => fail SafetyRefusal {
+            kind: .AncestorSymlinkEscape,
+            path: bowie.sanitize_terminal_text(container_path),
+            reason: "cannot inspect cleanup container: ${kind.message()}",
+        },
+    }
+    if st.kind is .Symlink {
+        fail SafetyRefusal {
+            kind: .SymlinkEscape,
+            path: bowie.sanitize_terminal_text(container_path),
+            reason: "refusing to clean through symlinked container directory",
+        }
+    }
+    if !(st.kind is .Dir) {
+        fail SafetyRefusal {
+            kind: .ProtectedRootPath,
+            path: bowie.sanitize_terminal_text(container_path),
+            reason: "cleanup container is not a directory",
+        }
+    }
+    let resolved_dir: str = try { std.sys.Fs.resolve(norm)? } catch {
+        std.sys.IoError { kind, .. } => fail SafetyRefusal {
+            kind: .AncestorSymlinkEscape,
+            path: bowie.sanitize_terminal_text(container_path),
+            reason: "cannot resolve cleanup container: ${kind.message()}",
+        },
+    }
+    let resolved_home: str = try { std.sys.Fs.resolve(home)? } catch {
+        std.sys.IoError { .. } => normalize_lexical_path(home),
+    }
+    let res_dir_low: str = unwrap_data_volume_firmlink(bowie.ascii_lower(normalize_lexical_path(resolved_dir)))
+    let res_home_low: str = unwrap_data_volume_firmlink(bowie.ascii_lower(normalize_lexical_path(resolved_home)))
+    if !is_strict_child(res_dir_low, res_home_low) {
+        fail SafetyRefusal {
+            kind: .AncestorSymlinkEscape,
+            path: bowie.sanitize_terminal_text(container_path),
+            reason: "cleanup container resolves outside user home directory",
+        }
+    }
+    if matches_ignore_rule(resolved_dir, eff_wl.view_of()) is .Some(rule) {
+        fail SafetyRefusal {
+            kind: .Whitelisted,
+            path: bowie.sanitize_terminal_text(container_path),
+            reason: "resolved cleanup container is protected by user ignore list (${bowie.sanitize_terminal_text(rule)})",
+        }
+    }
+    ValidatedContainer { path: norm, resolved: normalize_lexical_path(resolved_dir) }
+}
+
+/// Full 6-layer validation including leaf symlink target check and fail-closed ancestor
+/// symlink resolution. Returns the sealed `ValidatedPath` proof required by `execute_delete`.
+pub fn validate_path(raw: str, whitelist: [str]) -> ValidatedPath needs { std.sys.Fs } fails { SafetyRefusal } {
+    let eff_wl: Vec<str> = expand_canonical_whitelist(whitelist)
+    // Layers 1-5: lexical check on the literal path.
+    let norm: str = validate_path_lexical(raw, eff_wl.view_of())?
+
+    // Layer 6a: inspect leaf via lstat; if it is a symlink, check its target too (deny-only).
+    // Only `NotFound` is tolerated; permission/encoding errors fail closed.
+    let leaf_st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(norm)?) } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound {
+            .None
+        } else {
+            fail SafetyRefusal {
+                kind: .AncestorSymlinkEscape,
+                path: bowie.sanitize_terminal_text(raw),
+                reason: "cannot stat deletion target safely: ${kind.message()}",
+            }
+        },
+    }
+    if leaf_st is .Some(st) && st.kind is .Symlink {
+        let target: str = try { std.sys.Fs.read_link(norm)? } catch {
+            std.sys.IoError { .. } => fail SafetyRefusal {
+                kind: .SymlinkEscape,
+                path: bowie.sanitize_terminal_text(raw),
+                reason: "unable to inspect symlink target for safety verification",
+            },
+        }
+        let abs_target: str = if !target.is_empty() && target.byte(0) == '/' {
+            target.clone()
+        } else {
+            std.path.normalize(std.path.join(bowie.path_dirname(norm), target))
+        }
+        let _ = try { validate_path_lexical(abs_target, eff_wl.view_of())? } catch {
+            SafetyRefusal { reason, .. } => fail SafetyRefusal {
+                kind: .SymlinkEscape,
+                path: bowie.sanitize_terminal_text(raw),
+                reason: "symlink points to protected target '${bowie.sanitize_terminal_text(abs_target)}': ${reason}",
+            },
+        }
+    }
+
+    // Layer 6b: fail-closed ancestor directory resolution!
+    // Only `NotFound` falls back; any I/O or non-UTF-8 resolution error fails closed.
+    let parent: str = bowie.path_dirname(norm)
+    let leaf_name: str = bowie.path_basename(norm)
+    let resolved_parent: str = try { std.sys.Fs.resolve(parent)? } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound {
+            parent.clone()
+        } else {
+            fail SafetyRefusal {
+                kind: .AncestorSymlinkEscape,
+                path: bowie.sanitize_terminal_text(raw),
+                reason: "cannot safely resolve parent directory '${bowie.sanitize_terminal_text(parent)}': ${kind.message()}",
+            }
+        },
+    }
+    let rp_norm: str = normalize_lexical_path(resolved_parent)
+    let joined: str = if rp_norm == "/" { "/${leaf_name}" } else { "${rp_norm}/${leaf_name}" }
+    let resolved_full: str = normalize_lexical_path(joined)
+    if bowie.ascii_lower(resolved_full) != bowie.ascii_lower(norm) {
+        let _ = try { validate_path_lexical(resolved_full, eff_wl.view_of())? } catch {
+            SafetyRefusal { reason, .. } => fail SafetyRefusal {
+                kind: .AncestorSymlinkEscape,
+                path: bowie.sanitize_terminal_text(raw),
+                reason: "ancestor symlink resolves to protected path '${bowie.sanitize_terminal_text(resolved_full)}': ${reason}",
+            },
+        }
+    }
+
+    ValidatedPath {
+        raw: raw.clone(),
+        normalized: norm,
+        resolved: resolved_full,
+        expected_parent: rp_norm,
+    }
+}
+
+/// Checks recursively whether a directory tree contains any cross-device mount (`st_dev` differs)
+/// or any protected/ignored descendant before `remove_tree` touches disk.
+priv fn preflight_tree_safe(root: str, root_dev: u64, whitelist: [str]) needs { std.sys.Fs } fails { SafetyRefusal } {
+    let stack: Vec<str> = [root.clone()]
+    let visited: u64 = 0
+    while !stack.is_empty() {
+        let idx: u64 = stack.len() - 1
+        let cur: str = stack[idx].clone()
+        stack.truncate(idx)
+        visited += 1
+        if visited > 50_000 { return }
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(cur)? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for e in entries {
+            let child: str = std.path.join(cur, e.name)
+            if matches_ignore_rule(child, whitelist) is .Some(rule) {
+                fail SafetyRefusal {
+                    kind: .WhitelistedDescendant,
+                    path: bowie.sanitize_terminal_text(child),
+                    reason: "subtree contains protected ignore-list entry (${bowie.sanitize_terminal_text(rule)})",
+                }
+            }
+            let cst: std.sys.Stat = try { std.sys.Fs.stat(child)? } catch {
+                std.sys.IoError { .. } => continue,
+            }
+            if root_dev != 0 && cst.dev != 0 && cst.dev != root_dev {
+                fail SafetyRefusal {
+                    kind: .CrossDeviceMount,
+                    path: bowie.sanitize_terminal_text(child),
+                    reason: "refusing recursive delete across mounted filesystem boundary",
+                }
+            }
+            let child_low: str = unwrap_data_volume_firmlink(bowie.ascii_lower(normalize_lexical_path(child)))
+            check_protected_user_state(child, child_low)?
+            if cst.kind is .Dir {
+                stack.push(child)
+            }
+        }
+    }
+}
+
+/// Allocates a collision-free destination path inside `trash_dir` using atomic `create_dir_mode`
+/// staging when the base name is already occupied (so earlier trashed files can never be overwritten).
+priv fn unique_trash_dest(trash_dir: str, name: str, stamp: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let base: str = std.path.join(trash_dir, name)
+    if !std.sys.Fs.exists(base)? {
+        return base
+    }
+    let attempt: u64 = 1
+    while attempt <= 1000 {
+        let cand: str = std.path.join(trash_dir, "${name}.${stamp}.${attempt}")
+        if !std.sys.Fs.exists(cand)? {
+            return cand
+        }
+        attempt += 1
+    }
+    fail std.sys.io(std.sys.IoKind.Exists, base)
+}
+
+/// Writes a FreeDesktop `.trashinfo` sidecar file on Linux so trashed items can be restored.
+priv fn write_linux_trashinfo(trash_dir: str, dest_name: str, orig_path: str, stamp_secs: u64) -> bool needs { std.sys.Fs } {
+    if std.os.target() is .MacOs { return false }
+    if !trash_dir.ends_with("/files") { return false }
+    let base_trash: str = bowie.path_dirname(trash_dir)
+    let info_dir: str = std.path.join(base_trash, "info")
+    let info_path: str = std.path.join(info_dir, "${dest_name}.trashinfo")
+    let ts: str = bowie.format_utc_rfc3339(stamp_secs.to_i64())
+    let body: str = "[Trash Info]\nPath=${orig_path}\nDeletionDate=${ts}\n"
+    try {
+        std.sys.Fs.make_dir_all(info_dir)?
+        std.sys.write_text(info_path, body)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+/// On macOS, tries Apple's `/usr/bin/trash` utility for native Finder Put Back & cross-volume
+/// Trash support (only when running against real host filesystem, never in MemFs).
+priv fn try_macos_native_trash(resolved_path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !(std.os.target() is .MacOs) { return false }
+    if !std.sys.allows_native_spawn() { return false }
+    if !((try std.sys.Fs.exists("/usr/bin/trash")).ok() ?? false) { return false }
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/trash")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, resolved_path)
+    std.sys.timeout(mut cmd, 30_000_000_000u64)
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    if out.timed_out { return false }
+    match out.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+/// Executes a deletion ONLY on a compile-time sealed `ValidatedPath`.
+/// - Re-resolves parent directory just before syscall to prevent parent-swap TOCTOU.
+/// - Re-verifies `expected_id` (FileId) at the deletion boundary (fails closed if missing or changed).
+/// - Checks directory subtrees for cross-device mounts & protected descendants before `remove_tree`.
+/// - In `Trash` mode on macOS, prefers `/usr/bin/trash` (Finder Put Back + cross-volume),
+///   falling back to collision-free rename into `trash_dir` (plus `.trashinfo` on Linux).
+pub fn execute_delete(
+    target: ValidatedPath,
+    mode: DeleteMode,
+    trash_dir: str,
+    whitelist: [str],
+    expected_id: Option<std.sys.FileId>,
+    bytes_estimate: u64,
+    stamp_secs: u64,
+) -> DeleteOutcome needs { std.sys.Fs, std.sys.Process } fails { SafetyRefusal, std.sys.IoError } {
+    let p: str = target.resolved.clone()
+
+    match mode {
+        .DryRun => return DeleteOutcome {
+            path: p,
+            action: "DRY_RUN",
+            dest: "",
+            bytes_freed: bytes_estimate,
+        },
+        _ => (),
+    }
+
+    // Re-verify parent resolution against the proof captured during `validate_path`.
+    let parent_now: str = normalize_lexical_path(std.sys.Fs.resolve(bowie.path_dirname(target.normalized))?)
+    if parent_now != target.expected_parent {
+        fail SafetyRefusal {
+            kind: .IdentityChanged,
+            path: bowie.sanitize_terminal_text(p),
+            reason: "parent directory changed between validation and deletion",
+        }
+    }
+
+    let cur_st: std.sys.Stat = std.sys.Fs.stat(p)?
+    // Fail-closed anti-TOCTOU identity verification whenever caller captured a FileId.
+    if expected_id is .Some(want_id) {
+        match std.sys.Stat.file_id(cur_st) {
+            .Some(cur_id) => if cur_id != want_id {
+                fail SafetyRefusal {
+                    kind: .IdentityChanged,
+                    path: bowie.sanitize_terminal_text(p),
+                    reason: "file identity (dev/inode) changed between scan and deletion",
+                }
+            },
+            .None => fail SafetyRefusal {
+                kind: .IdentityChanged,
+                path: bowie.sanitize_terminal_text(p),
+                reason: "could not verify file identity at deletion boundary",
+            },
+        }
+    }
+
+    if cur_st.kind is .Dir {
+        let eff_wl: Vec<str> = expand_canonical_whitelist(whitelist)
+        preflight_tree_safe(p, cur_st.dev, eff_wl.view_of())?
+    }
+
+    match mode {
+        .DryRun => DeleteOutcome {
+            path: p,
+            action: "DRY_RUN",
+            dest: "",
+            bytes_freed: bytes_estimate,
+        },
+        .Trash => {
+            if try_macos_native_trash(p) {
+                return DeleteOutcome {
+                    path: p,
+                    action: "TRASHED",
+                    dest: trash_dir.clone(),
+                    bytes_freed: 0,
+                }
+            }
+            std.sys.Fs.make_dir_all(trash_dir)?
+            let dest: str = unique_trash_dest(trash_dir, bowie.path_basename(p), stamp_secs)?
+            std.sys.Fs.rename(p, dest)?
+            let _ = write_linux_trashinfo(trash_dir, bowie.path_basename(dest), p, stamp_secs)
+            DeleteOutcome {
+                path: p,
+                action: "TRASHED",
+                dest,
+                bytes_freed: 0,
+            }
+        },
+        .Permanent => {
+            std.sys.Fs.remove_tree(p)?
+            DeleteOutcome {
+                path: p,
+                action: "REMOVED",
+                dest: "",
+                bytes_freed: bytes_estimate,
+            }
+        },
+    }
+}

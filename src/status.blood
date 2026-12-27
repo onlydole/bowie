@@ -1,0 +1,851 @@
+/// Live system health monitor, macOS & Linux native collectors, zombie parent attribution,
+/// and Mole's weighted 0–100 health score.
+namespace bowie
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct CpuStatus {
+    pub usage: f64 = 0.0,
+    pub load_1: f64 = 0.0,
+    pub load_5: f64 = 0.0,
+    pub load_15: f64 = 0.0,
+    pub logical_cpu: u64 = 1,
+    pub usage_available: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct MemoryStatus {
+    pub total: u64 = 0,
+    pub used: u64 = 0,
+    pub available: u64 = 0,
+    pub used_percent: f64 = 0.0,
+    pub pressure: str = "normal",
+    pub available_metric: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct DiskStatus {
+    pub mount: str = "/",
+    pub total: u64 = 0,
+    pub used: u64 = 0,
+    pub free: u64 = 0,
+    pub used_percent: f64 = 0.0,
+    pub smart_status: str = "unknown",
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct DiskIoStatus {
+    pub read_mb_s: f64 = 0.0,
+    pub write_mb_s: f64 = 0.0,
+    pub available: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct ThermalStatus {
+    pub cpu_temp_c: f64 = 0.0,
+    pub available: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct BatteryStatus {
+    pub present: bool = false,
+    pub level_percent: u64 = 100,
+    pub capacity_percent: u64 = 100,
+    pub cycle_count: u64 = 0,
+    pub health: str = "Normal",
+    pub charging: bool = false,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ProcessItem {
+    pub pid: u64,
+    pub name: str,
+    pub cpu_percent: f64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct ZombieParent {
+    pub pid: u64,
+    pub name: str,
+    pub count: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct HealthResult {
+    pub score: u64,
+    pub band: str,
+    pub message: str,
+    pub issues: Vec<str>,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SystemStatus {
+    pub host: str,
+    pub os: str,
+    pub collected_at: str,
+    pub health_score: u64,
+    pub health_band: str,
+    pub health_message: str,
+    pub uptime_secs: u64,
+    pub uptime: str,
+    pub cpu: CpuStatus,
+    pub memory: MemoryStatus,
+    pub disks: Vec<DiskStatus>,
+    pub disk_io: DiskIoStatus,
+    pub thermal: ThermalStatus,
+    pub battery: BatteryStatus,
+    pub top_processes: Vec<ProcessItem>,
+    pub zombie_count: u64,
+    pub zombie_parents: Vec<ZombieParent>,
+}
+
+/// Checks whether a disk is critically full (>= 90% used AND < 30 GB free),
+/// using the reported `d.free` directly (not `total - used`, which ignores APFS reserved blocks).
+pub fn disk_is_critical(d: DiskStatus) -> bool {
+    if d.used_percent < 90.0 { return false }
+    let free: u64 = if d.free > 0 || d.used == 0 {
+        d.free
+    } else if d.total > d.used {
+        d.total - d.used
+    } else {
+        0
+    }
+    free < 30_000_000_000
+}
+
+/// Reports whether a battery health string indicates service is required.
+pub fn battery_needs_service(health: str) -> bool {
+    let low: str = ascii_lower(health.trim())
+    low == "check battery" || low == "permanent battery failure"
+        || low == "service recommended" || low == "service battery"
+        || low == "replace soon" || low == "replace now"
+}
+
+/// Computes Mole's exact weighted system health score (0-100) and human diagnosis.
+/// Pure function — zero side effects, 100% deterministic.
+pub fn calculate_health_score(
+    cpu: CpuStatus,
+    mem: MemoryStatus,
+    disks: [DiskStatus],
+    disk_io: DiskIoStatus,
+    thermal: ThermalStatus,
+    battery: BatteryStatus,
+    uptime_secs: u64,
+) -> HealthResult {
+    let score: f64 = 100.0
+    let issues: Vec<str> = []
+
+    // CPU penalty (weight 30, thresholds 50% / 85%).
+    if cpu.usage > 50.0 {
+        let pen: f64 = if cpu.usage > 85.0 {
+            30.0 * (cpu.usage - 50.0) / 50.0
+        } else {
+            15.0 * (cpu.usage - 50.0) / 35.0
+        }
+        score -= pen
+        if cpu.usage > 85.0 { issues.push("High CPU") }
+    }
+
+    // Memory penalty (weight 25, thresholds 70% / 88%).
+    if mem.used_percent > 70.0 {
+        let pen: f64 = if mem.used_percent > 88.0 {
+            25.0 * (mem.used_percent - 70.0) / 30.0
+        } else {
+            12.5 * (mem.used_percent - 70.0) / 18.0
+        }
+        score -= pen
+        if mem.used_percent > 88.0 { issues.push("High Memory") }
+    }
+    if mem.pressure == "warn" {
+        score -= 5.0
+        issues.push("Memory Pressure")
+    } else if mem.pressure == "critical" {
+        score -= 15.0
+        issues.push("Critical Memory")
+    }
+
+    // Disk capacity & SMART penalties (weight 20, thresholds 80% / 93%).
+    let smart_failed: bool = false
+    for i in 0..disks.len() {
+        let d: DiskStatus = disks[i].clone()
+        if d.mount == "/" || d.mount == "/System/Volumes/Data" {
+            if d.used_percent > 80.0 {
+                let pen: f64 = if d.used_percent > 93.0 {
+                    20.0 * (d.used_percent - 80.0) / 20.0
+                } else {
+                    10.0 * (d.used_percent - 80.0) / 13.0
+                }
+                score -= pen
+            }
+            if disk_is_critical(d) {
+                issues.push("Disk Almost Full")
+            }
+        }
+        if ascii_lower(d.smart_status) == "failing" {
+            smart_failed = true
+        }
+    }
+    if smart_failed {
+        if score > 44.0 { score = 44.0 }
+        issues.push("Disk SMART Failing")
+    }
+
+    // Thermal penalty (weight 15, thresholds 65C / 85C).
+    if thermal.available && thermal.cpu_temp_c > 65.0 {
+        if thermal.cpu_temp_c > 85.0 {
+            score -= 15.0
+            issues.push("Overheating")
+        } else {
+            score -= 15.0 * (thermal.cpu_temp_c - 65.0) / 20.0
+        }
+    }
+
+    // Disk I/O penalty (weight 10, thresholds 50 / 150 MB/s).
+    if disk_io.available {
+        let total_io: f64 = disk_io.read_mb_s + disk_io.write_mb_s
+        if total_io > 50.0 {
+            if total_io > 150.0 {
+                score -= 10.0
+                issues.push("Heavy Disk IO")
+            } else {
+                score -= 10.0 * (total_io - 50.0) / 100.0
+            }
+        }
+    }
+
+    // Battery penalty.
+    if battery.present {
+        if battery_needs_service(battery.health) || battery.capacity_percent < 60 {
+            score -= 5.0
+            issues.push("Battery Service Soon")
+        } else if battery.capacity_percent < 80 || battery.cycle_count >= 1000 {
+            score -= 2.0
+        }
+    }
+
+    // Uptime penalty (>14 days -3, >7 days -1).
+    if uptime_secs > 14 * 86400 {
+        score -= 3.0
+        issues.push("Restart Recommended")
+    } else if uptime_secs > 7 * 86400 {
+        score -= 1.0
+    }
+
+    let final_score: u64 = if score < 0.0 { 0 } else if score > 100.0 { 100 } else { score.to_u64() }
+    let band: str = if final_score >= 85 { "Excellent" }
+        else if final_score >= 65 { "Good" }
+        else if final_score >= 45 { "Fair" }
+        else { "Needs Attention" }
+    let msg: str = if issues.is_empty() {
+        band.clone()
+    } else {
+        "${band}: ${std.text.join(issues, ", ")}"
+    }
+    HealthResult { score: final_score, band, message: msg, issues }
+}
+
+// ============================================================================
+// Pure parsers (100% unit-tested with Linux + macOS fixtures; saturating math!)
+// ============================================================================
+
+/// Parses Linux `/proc/meminfo` text into `MemoryStatus` (saturating arithmetic).
+pub fn parse_linux_meminfo(text: str) -> MemoryStatus {
+    let total_kb: u64 = 0
+    let avail_kb: u64 = 0
+    let free_kb: u64 = 0
+    let buffers_kb: u64 = 0
+    let cached_kb: u64 = 0
+    let lines: Vec<str> = text.lines()
+    for line in lines {
+        let parts: Vec<str> = std.text.split_whitespace(line)
+        if parts.len() < 2 { continue }
+        let key: str = parts[0].clone()
+        let val: u64 = (try std.num.parse_u64(parts[1])).ok() ?? 0
+        if key == "MemTotal:" { total_kb = val }
+        else if key == "MemAvailable:" { avail_kb = val }
+        else if key == "MemFree:" { free_kb = val }
+        else if key == "Buffers:" { buffers_kb = val }
+        else if key == "Cached:" { cached_kb = val }
+    }
+    let fallback_avail: u64 = std.u64.saturating_add(std.u64.saturating_add(free_kb, buffers_kb), cached_kb)
+    let eff_avail_kb: u64 = if avail_kb > 0 { avail_kb } else { fallback_avail }
+    let total: u64 = std.u64.saturating_mul(total_kb, 1024)
+    let avail_bytes: u64 = std.u64.saturating_mul(eff_avail_kb, 1024)
+    let available: u64 = if avail_bytes > total { total } else { avail_bytes }
+    let used: u64 = if total > available { total - available } else { 0 }
+    let pct: f64 = if total > 0 { (used.to_f64() * 100.0) / total.to_f64() } else { 0.0 }
+    let pressure: str = if pct >= 92.0 { "critical" } else if pct >= 82.0 { "warn" } else { "normal" }
+    MemoryStatus { total, used, available, used_percent: pct, pressure, available_metric: total > 0 }
+}
+
+/// Parses macOS `vm_stat` output (including dynamic Apple Silicon 16384B / Intel 4096B page size),
+/// combined with `hw.memsize` total bytes and optional `kern.memorystatus_vm_pressure_level` (1/2/4).
+pub fn parse_macos_vm_stat(text: str, total_mem_bytes: u64, pressure_level: u64) -> MemoryStatus {
+    let page_size: u64 = 4096
+    let pages_free: u64 = 0
+    let pages_inactive: u64 = 0
+    let pages_speculative: u64 = 0
+    let pages_purgeable: u64 = 0
+
+    let lines: Vec<str> = text.lines()
+    for line in lines {
+        let trimmed: str = line.trim()
+        if trimmed.contains("page size of ") {
+            if (try trimmed.find("page size of ")).ok() is .Some(pos) {
+                let tail: str = trimmed[pos + 13..].clone()
+                let toks: Vec<str> = std.text.split_whitespace(tail)
+                if !toks.is_empty() {
+                    let ps: u64 = (try std.num.parse_u64(toks[0])).ok() ?? 4096
+                    if ps >= 4096 && ps <= 65536 { page_size = ps }
+                }
+            }
+            continue
+        }
+        if (try trimmed.find(":")).ok() is .Some(colon) {
+            let label: str = trimmed[0..colon].trim()
+            let val_raw: str = trimmed[colon + 1..].trim().replace(".", "")
+            let pages: u64 = (try std.num.parse_u64(val_raw)).ok() ?? 0
+            if label == "Pages free" { pages_free = pages }
+            else if label == "Pages inactive" { pages_inactive = pages }
+            else if label == "Pages speculative" { pages_speculative = pages }
+            else if label == "Pages purgeable" { pages_purgeable = pages }
+        }
+    }
+
+    let avail_pages: u64 = std.u64.saturating_add(
+        std.u64.saturating_add(pages_free, pages_inactive),
+        std.u64.saturating_add(pages_speculative, pages_purgeable),
+    )
+    let raw_avail: u64 = std.u64.saturating_mul(avail_pages, page_size)
+    let available: u64 = if total_mem_bytes > 0 && raw_avail > total_mem_bytes { total_mem_bytes } else { raw_avail }
+    let used: u64 = if total_mem_bytes > available { total_mem_bytes - available } else { 0 }
+    let pct: f64 = if total_mem_bytes > 0 { (used.to_f64() * 100.0) / total_mem_bytes.to_f64() } else { 0.0 }
+    let pressure: str = if pressure_level >= 4 { "critical" }
+        else if pressure_level >= 2 { "warn" }
+        else if pct >= 92.0 { "critical" }
+        else if pct >= 82.0 { "warn" }
+        else { "normal" }
+    MemoryStatus {
+        total: total_mem_bytes,
+        used,
+        available,
+        used_percent: pct,
+        pressure,
+        available_metric: total_mem_bytes > 0,
+    }
+}
+
+/// Parses macOS `sysctl -n kern.boottime` (`{ sec = 1735000000, usec = 123456 } ...`)
+/// into uptime seconds relative to `now_epoch_secs`.
+pub fn parse_macos_boottime(text: str, now_epoch_secs: i64) -> u64 {
+    let Some(pos) = (try text.find("sec =")).ok() else { return 0 }
+    let tail: str = text[pos + 5..].trim()
+    let end: u64 = 0
+    while end < tail.len() && tail.byte(end) >= '0' && tail.byte(end) <= '9' {
+        end += 1
+    }
+    if end == 0 { return 0 }
+    let boot_secs: i64 = (try std.num.parse_i64(tail[0..end].clone())).ok() ?? 0
+    if boot_secs <= 0 || now_epoch_secs <= boot_secs { return 0 }
+    (now_epoch_secs - boot_secs).to_u64()
+}
+
+/// Parses macOS `pmset -g batt` output (`InternalBattery-0 ... 87%; discharging; ...`).
+pub fn parse_macos_pmset_batt(text: str) -> BatteryStatus {
+    let b: BatteryStatus = BatteryStatus {}
+    if !text.contains("InternalBattery") { return b }
+    b.present = true
+    let low: str = ascii_lower(text)
+    b.charging = low.contains("charging;") && !low.contains("discharging")
+    if (try text.find("%")).ok() is .Some(pct_pos) {
+        let start: u64 = pct_pos
+        while start > 0 && text.byte(start - 1) >= '0' && text.byte(start - 1) <= '9' {
+            start -= 1
+        }
+        if start < pct_pos {
+            let lvl: u64 = (try std.num.parse_u64(text[start..pct_pos].clone())).ok() ?? 100
+            b.level_percent = if lvl > 100 { 100 } else { lvl }
+        }
+    }
+    b
+}
+
+/// Strips leading `ioreg` tree prefix characters (`|`, spaces, tabs) from a line.
+priv fn strip_ioreg_prefix(line: str) -> str {
+    let i: u64 = 0
+    while i < line.len() {
+        let b: u8 = line.byte(i)
+        if b == '|' || b == ' ' || b == '\t' || b == '+' || b == '-' {
+            i += 1
+        } else {
+            break
+        }
+    }
+    line[i..].trim()
+}
+
+/// Parses `ioreg -r -n AppleSmartBattery -w 0` output to enrich macOS battery cycle count,
+/// real maximum capacity percentage, and health status.
+pub fn enrich_macos_battery_ioreg(b: BatteryStatus, ioreg_out: str) -> BatteryStatus {
+    let out: BatteryStatus = b.clone()
+    let raw_max: u64 = 0
+    let design_cap: u64 = 0
+    let max_cap_pct: u64 = 0
+    let perm_fail: u64 = 0
+    let lines: Vec<str> = ioreg_out.lines()
+    for line in lines {
+        let t: str = strip_ioreg_prefix(line)
+        if t.starts_with("\"CycleCount\" =") {
+            let v: str = t["\"CycleCount\" =".len()..].trim()
+            if (try std.num.parse_u64(v)).ok() is .Some(n) { out.cycle_count = n }
+        } else if t.starts_with("\"AppleRawMaxCapacity\" =") {
+            let v: str = t["\"AppleRawMaxCapacity\" =".len()..].trim()
+            if (try std.num.parse_u64(v)).ok() is .Some(n) { raw_max = n }
+        } else if t.starts_with("\"DesignCapacity\" =") {
+            let v: str = t["\"DesignCapacity\" =".len()..].trim()
+            if (try std.num.parse_u64(v)).ok() is .Some(n) { design_cap = n }
+        } else if t.starts_with("\"MaxCapacity\" =") {
+            let v: str = t["\"MaxCapacity\" =".len()..].trim()
+            if (try std.num.parse_u64(v)).ok() is .Some(n) { max_cap_pct = n }
+        } else if t.starts_with("\"PermanentFailureStatus\" =") {
+            let v: str = t["\"PermanentFailureStatus\" =".len()..].trim()
+            if (try std.num.parse_u64(v)).ok() is .Some(n) { perm_fail = n }
+        }
+    }
+    if design_cap > 0 && raw_max > 0 {
+        let pct: u64 = std.u64.saturating_mul(raw_max, 100) / design_cap
+        out.capacity_percent = if pct > 100 { 100 } else { pct }
+    } else if max_cap_pct > 0 && max_cap_pct <= 100 {
+        out.capacity_percent = max_cap_pct
+    }
+    if perm_fail != 0 || out.capacity_percent < 80 {
+        out.health = "Service Recommended"
+    }
+    out
+}
+
+/// Parses macOS `top -l 2 -n 0 -s 0` for the second (warm) `CPU usage: X% user, Y% sys, Z% idle` line.
+pub fn parse_macos_top_cpu(text: str) -> Option<f64> {
+    let found: Option<f64> = .None
+    let lines: Vec<str> = text.lines()
+    for line in lines {
+        if !line.starts_with("CPU usage:") { continue }
+        if (try line.find("% idle")).ok() is .Some(idle_pos) {
+            let start: u64 = idle_pos
+            while start > 0 {
+                let c: u8 = line.byte(start - 1)
+                if (c >= '0' && c <= '9') || c == '.' {
+                    start -= 1
+                } else {
+                    break
+                }
+            }
+            if start < idle_pos {
+                if (try std.num.parse_f64(line[start..idle_pos].clone())).ok() is .Some(idle_pct) {
+                    let used: f64 = 100.0 - idle_pct
+                    let clamped: f64 = if used < 0.0 { 0.0 } else if used > 100.0 { 100.0 } else { used }
+                    found = .Some(clamped)
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Parses Linux `/proc/stat` first `cpu ` aggregate line into `(total_ticks, idle_ticks)`.
+pub fn parse_linux_proc_stat(text: str) -> Option<(u64, u64)> {
+    let lines: Vec<str> = text.lines()
+    for line in lines {
+        if !line.starts_with("cpu ") { continue }
+        let parts: Vec<str> = std.text.split_whitespace(line)
+        if parts.len() < 5 { return .None }
+        let total: u64 = 0
+        let idle: u64 = 0
+        for i in 1..parts.len() {
+            let v: u64 = (try std.num.parse_u64(parts[i])).ok() ?? 0
+            total = std.u64.saturating_add(total, v)
+            if i == 4 || i == 5 {
+                idle = std.u64.saturating_add(idle, v)
+            }
+        }
+        return .Some((total, idle))
+    }
+    .None
+}
+
+/// Parses `/proc/loadavg` or macOS `vm.loadavg` (`"0.42 0.38 0.31 ..."`).
+pub fn parse_linux_loadavg(text: str, logical_cpu: u64) -> CpuStatus {
+    let parts: Vec<str> = std.text.split_whitespace(text)
+    let l1: f64 = if parts.len() >= 1 { (try std.num.parse_f64(parts[0])).ok() ?? 0.0 } else { 0.0 }
+    let l5: f64 = if parts.len() >= 2 { (try std.num.parse_f64(parts[1])).ok() ?? 0.0 } else { 0.0 }
+    let l15: f64 = if parts.len() >= 3 { (try std.num.parse_f64(parts[2])).ok() ?? 0.0 } else { 0.0 }
+    let cores: u64 = if logical_cpu == 0 { 1 } else { logical_cpu }
+    let est_usage: f64 = (l1 / cores.to_f64()) * 100.0
+    let clamped: f64 = if est_usage > 100.0 { 100.0 } else if est_usage < 0.0 { 0.0 } else { est_usage }
+    CpuStatus { usage: clamped, load_1: l1, load_5: l5, load_15: l15, logical_cpu: cores, usage_available: false }
+}
+
+/// Parses Linux `/proc/uptime` (`"12345.67 45678.90"`).
+pub fn parse_linux_uptime(text: str) -> u64 {
+    let parts: Vec<str> = std.text.split_whitespace(text)
+    if parts.is_empty() { return 0 }
+    let secs_f: f64 = (try std.num.parse_f64(parts[0])).ok() ?? 0.0
+    if secs_f < 0.0 { 0 } else { secs_f.to_u64() }
+}
+
+/// Parses POSIX `df -Pk <mount>` output into `DiskStatus` (saturating arithmetic;
+/// computes used from `total - free` when `total >= free` for APFS container consistency).
+pub fn parse_df_root(text: str) -> Option<DiskStatus> {
+    let lines: Vec<str> = text.lines()
+    if lines.len() < 2 { return .None }
+    let last: str = lines[lines.len() - 1].trim()
+    let parts: Vec<str> = std.text.split_whitespace(last)
+    if parts.len() < 6 { return .None }
+    let total_kb: u64 = (try std.num.parse_u64(parts[1])).ok() ?? 0
+    let used_kb: u64 = (try std.num.parse_u64(parts[2])).ok() ?? 0
+    let avail_kb: u64 = (try std.num.parse_u64(parts[3])).ok() ?? 0
+    let mount: str = parts[5].clone()
+    let total: u64 = std.u64.saturating_mul(total_kb, 1024)
+    let free: u64 = std.u64.saturating_mul(avail_kb, 1024)
+    let used: u64 = if total >= free && (std.os.target() is .MacOs) {
+        total - free
+    } else {
+        std.u64.saturating_mul(used_kb, 1024)
+    }
+    let pct: f64 = if total > 0 { (used.to_f64() * 100.0) / total.to_f64() } else { 0.0 }
+    .Some(DiskStatus { mount, total, used, free, used_percent: pct, smart_status: "unknown" })
+}
+
+/// Splits the first 4 whitespace-delimited tokens from a `ps` row and preserves the entire
+/// remainder verbatim as the process name (so names with spaces like `Google Chrome Helper`
+/// are never truncated!).
+priv fn split_ps_row(line: str) -> Option<(str, str, str, str, str)> {
+    let n: u64 = line.len()
+    let i: u64 = 0
+    let fields: Vec<str> = []
+    for _ in 0..4 {
+        while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+        if i >= n { return .None }
+        let start: u64 = i
+        while i < n && line.byte(i) != ' ' && line.byte(i) != '\t' { i += 1 }
+        fields.push(line[start..i].clone())
+    }
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    if i >= n { return .None }
+    let comm: str = line[i..n].trim()
+    .Some((fields[0].clone(), fields[1].clone(), fields[2].clone(), fields[3].clone(), comm))
+}
+
+/// Parses `ps` output (`pid=,ppid=,stat=,pcpu=,comm=`) for top CPU processes and
+/// zombie parent attribution (up to top 3 zombie parents, matching Mole's contract).
+pub fn parse_ps_output(text: str) -> (Vec<ProcessItem>, u64, Vec<ZombieParent>) {
+    let pid_names: Map<u64, str> = Map.new()
+    let zombie_by_ppid: Map<u64, u64> = Map.new()
+    let procs: Vec<ProcessItem> = []
+    let zombie_count: u64 = 0
+
+    let lines: Vec<str> = text.lines()
+    for line in lines {
+        let Some((s_pid, s_ppid, stat_s, s_pcpu, raw_comm)) = split_ps_row(line) else { continue }
+        let pid: u64 = (try std.num.parse_u64(s_pid)).ok() ?? 0
+        let ppid: u64 = (try std.num.parse_u64(s_ppid)).ok() ?? 0
+        let pcpu: f64 = (try std.num.parse_f64(s_pcpu.replace(",", "."))).ok() ?? 0.0
+        let comm: str = sanitize_terminal_text(path_basename(raw_comm))
+        pid_names.insert(pid, comm.clone())
+        if stat_s.starts_with("Z") {
+            zombie_count += 1
+            let prev: u64 = zombie_by_ppid.lookup(ppid) ?? 0
+            zombie_by_ppid.insert(ppid, prev + 1)
+        }
+        procs.push(ProcessItem { pid, name: comm, cpu_percent: pcpu })
+    }
+
+    procs.sort_by { a, b =>
+        let ai: u64 = (a.cpu_percent * 10.0).to_u64()
+        let bi: u64 = (b.cpu_percent * 10.0).to_u64()
+        bi.cmp(ai)
+    }
+    let top: Vec<ProcessItem> = []
+    let take_p: u64 = if procs.len() > 5 { 5 } else { procs.len() }
+    for i in 0..take_p {
+        top.push(procs[i].clone())
+    }
+
+    let zparents: Vec<ZombieParent> = []
+    let keys: [u64] = zombie_by_ppid.keys_view()
+    for i in 0..keys.len() {
+        let ppid: u64 = keys[i]
+        let cnt: u64 = zombie_by_ppid.lookup(ppid) ?? 0
+        let pname: str = match pid_names.get_view(ppid) { .Some(n) => n.to_owned(), .None => "pid ${ppid}" }
+        zparents.push(ZombieParent { pid: ppid, name: pname, count: cnt })
+    }
+    zparents.sort_by { a, b => b.count.cmp(a.count) }
+    let top_z: Vec<ZombieParent> = []
+    let take_z: u64 = if zparents.len() > 3 { 3 } else { zparents.len() }
+    for i in 0..take_z {
+        top_z.push(zparents[i].clone())
+    }
+
+    (top, zombie_count, top_z)
+}
+
+/// Runs a bounded external command with a 3-second timeout, returning stdout if exit 0.
+priv fn run_probe(program: str, args: [str]) -> Option<str> needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for i in 0..args.len() {
+        std.sys.arg(mut cmd, args[i])
+    }
+    std.sys.timeout(mut cmd, 3_000_000_000u64)
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if out.timed_out { return .None }
+    match out.status {
+        .Code { code } if code == 0u8 => .Some(out.stdout),
+        _ => .None,
+    }
+}
+
+priv fn count_linux_cpus() -> u64 needs { std.sys.Fs } {
+    let text: str = (try std.sys.Fs.read_text("/proc/cpuinfo")).ok() ?? ""
+    if text.is_empty() { return 1 }
+    let count: u64 = 0
+    let lines: Vec<str> = text.lines()
+    for line in lines {
+        if line.starts_with("processor") { count += 1 }
+    }
+    if count == 0 { 1 } else { count }
+}
+
+/// Collects a live `SystemStatus` snapshot for the current host (native Linux & macOS collectors).
+pub fn collect_system_status() -> SystemStatus needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
+    let host: str = sanitize_terminal_text((try std.sys.Env.hostname()).ok() ?? "localhost")
+    let os_label: str = match std.os.target() {
+        .MacOs => "macOS",
+        .Linux => "Linux",
+        .Windows => "Windows",
+        .Wasm => "Wasm",
+    }
+    let now_s: i64 = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let collected_at: str = format_utc_rfc3339(now_s)
+
+    let cpu: CpuStatus = CpuStatus {}
+    let mem: MemoryStatus = MemoryStatus {}
+    let thermal: ThermalStatus = ThermalStatus {}
+    let battery: BatteryStatus = BatteryStatus {}
+    let uptime_secs: u64 = 0
+    let disks: Vec<DiskStatus> = []
+
+    if std.os.target() is .Linux {
+        let cores: u64 = count_linux_cpus()
+        if (try std.sys.Fs.read_text("/proc/loadavg")).ok() is .Some(la) {
+            cpu = parse_linux_loadavg(la, cores)
+        } else {
+            cpu.logical_cpu = cores
+        }
+        // Sample real /proc/stat CPU tick delta over 100ms for true utilization.
+        if (try std.sys.Fs.read_text("/proc/stat")).ok() is .Some(s1) {
+            if parse_linux_proc_stat(s1) is .Some((t1, i1)) {
+                std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000i64 })
+                if (try std.sys.Fs.read_text("/proc/stat")).ok() is .Some(s2) {
+                    if parse_linux_proc_stat(s2) is .Some((t2, i2)) {
+                        if t2 > t1 {
+                            let dt: u64 = t2 - t1
+                            let di: u64 = if i2 >= i1 { i2 - i1 } else { 0 }
+                            let busy: u64 = if dt > di { dt - di } else { 0 }
+                            cpu.usage = (busy.to_f64() * 100.0) / dt.to_f64()
+                            cpu.usage_available = true
+                        }
+                    }
+                }
+            }
+        }
+        if (try std.sys.Fs.read_text("/proc/meminfo")).ok() is .Some(mi) {
+            mem = parse_linux_meminfo(mi)
+        }
+        if (try std.sys.Fs.read_text("/proc/uptime")).ok() is .Some(up) {
+            uptime_secs = parse_linux_uptime(up)
+        }
+        if (try std.sys.Fs.read_text("/sys/class/thermal/thermal_zone0/temp")).ok() is .Some(t) {
+            let milli: u64 = (try std.num.parse_u64(t.trim())).ok() ?? 0
+            if milli > 0 {
+                thermal.cpu_temp_c = milli.to_f64() / 1000.0
+                thermal.available = true
+            }
+        }
+        if (try std.sys.Fs.read_text("/sys/class/power_supply/BAT0/capacity")).ok() is .Some(cap) {
+            battery.present = true
+            battery.level_percent = (try std.num.parse_u64(cap.trim())).ok() ?? 100
+        }
+        if run_probe("df", ["-Pk", "/"]) is .Some(df_out) {
+            if parse_df_root(df_out) is .Some(d) { disks.push(move d) }
+        }
+    } else if std.os.target() is .MacOs {
+        let cores_s: str = run_probe("/usr/sbin/sysctl", ["-n", "hw.ncpu"]) ?? "1"
+        let cores: u64 = (try std.num.parse_u64(cores_s.trim())).ok() ?? 1
+        let load_s: str = run_probe("/usr/sbin/sysctl", ["-n", "vm.loadavg"]) ?? ""
+        let clean_load: str = load_s.replace("{", "").replace("}", "")
+        cpu = parse_linux_loadavg(clean_load, cores)
+        if run_probe("/usr/bin/top", ["-l", "2", "-n", "0", "-s", "0"]) is .Some(top_out) {
+            if parse_macos_top_cpu(top_out) is .Some(u) {
+                cpu.usage = u
+                cpu.usage_available = true
+            }
+        }
+
+        let memsize_s: str = run_probe("/usr/sbin/sysctl", ["-n", "hw.memsize"]) ?? "0"
+        let total_mem: u64 = (try std.num.parse_u64(memsize_s.trim())).ok() ?? 0
+        let pressure_s: str = run_probe("/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level"]) ?? "1"
+        let pressure_lvl: u64 = (try std.num.parse_u64(pressure_s.trim())).ok() ?? 1
+        if run_probe("/usr/bin/vm_stat", []) is .Some(vm_out) {
+            mem = parse_macos_vm_stat(vm_out, total_mem, pressure_lvl)
+        } else {
+            mem.total = total_mem
+        }
+
+        if run_probe("/usr/sbin/sysctl", ["-n", "kern.boottime"]) is .Some(bt) {
+            uptime_secs = parse_macos_boottime(bt, now_s)
+        }
+        if run_probe("/usr/bin/pmset", ["-g", "batt"]) is .Some(batt_out) {
+            battery = parse_macos_pmset_batt(batt_out)
+            if battery.present {
+                if run_probe("/usr/sbin/ioreg", ["-r", "-n", "AppleSmartBattery", "-w", "0"]) is .Some(io_out) {
+                    battery = enrich_macos_battery_ioreg(battery, io_out)
+                }
+            }
+        }
+        // Prefer APFS Data volume on macOS so we report real user storage, not the sealed system snapshot!
+        let df_opt: Option<str> = run_probe("/bin/df", ["-Pk", "/System/Volumes/Data"])
+        let df_final: Option<str> = match df_opt {
+            .Some(v) => .Some(v),
+            .None => run_probe("/bin/df", ["-Pk", "/"]),
+        }
+        if df_final is .Some(df_out) {
+            if parse_df_root(df_out) is .Some(d) { disks.push(move d) }
+        }
+    }
+
+    let top_procs: Vec<ProcessItem> = []
+    let zcount: u64 = 0
+    let zparents: Vec<ZombieParent> = []
+    let ps_out_opt: Option<str> = if std.os.target() is .MacOs {
+        run_probe("/bin/ps", ["-A", "-o", "pid=,ppid=,stat=,pcpu=,comm="])
+    } else {
+        run_probe("ps", ["-eo", "pid=,ppid=,stat=,pcpu=,comm="])
+    }
+    if ps_out_opt is .Some(ps_out) {
+        let (tp, zc, zp) = parse_ps_output(ps_out)
+        top_procs = tp
+        zcount = zc
+        zparents = zp
+    }
+
+    let disk_io: DiskIoStatus = DiskIoStatus {}
+    let health: HealthResult = calculate_health_score(cpu, mem, disks.view_of(), disk_io, thermal, battery, uptime_secs)
+
+    SystemStatus {
+        host,
+        os: os_label,
+        collected_at,
+        health_score: health.score,
+        health_band: health.band,
+        health_message: health.message,
+        uptime_secs,
+        uptime: format_uptime(uptime_secs),
+        cpu,
+        memory: mem,
+        disks,
+        disk_io,
+        thermal,
+        battery,
+        top_processes: top_procs,
+        zombie_count: zcount,
+        zombie_parents: zparents,
+    }
+}
+
+/// Renders the visual system health dashboard as a Blood Crimson & Rounded Card
+/// (all fields sanitized, severity-colored bars, CPU >100% preserved).
+pub fn render_status_dashboard(st: SystemStatus, opts: RenderOpts) -> str {
+    let binary: bool = opts.binary
+    let color: bool = opts.color
+    let w: u64 = 74
+    let out: str = ""
+    let score_txt: str = "${st.health_score}"
+    let score_colored: str = if st.health_score >= 85 { green(color, "● ${score_txt}") }
+        else if st.health_score >= 65 { cyan(color, "● ${score_txt}") }
+        else if st.health_score >= 45 { yellow(color, "● ${score_txt}") }
+        else { crimson(color, "● ${score_txt}") }
+
+    out.push(card_top("bowie status", w, color))
+    out.push(card_line(
+        "Health ${score_colored} ${bold(color, sanitize_terminal_text(st.health_message))}  ${dim(color, "${sanitize_terminal_text(st.host)} · ${st.os} · up ${st.uptime}")}",
+        w,
+        color,
+    ))
+    out.push(card_divider(w, color))
+
+    // CPU
+    let cpu_bar: str = render_bar_colored(st.cpu.usage, 18, color)
+    out.push(card_line(
+        "${bold(color, "CPU   ")}  ${cpu_bar}  ${pad_left(format_percent(st.cpu.usage), 6)}  ${dim(color, "load ${st.cpu.load_1} / ${st.cpu.load_5} (${st.cpu.logical_cpu}c)")}",
+        w,
+        color,
+    ))
+
+    // Memory
+    let mem_bar: str = render_bar_colored(st.memory.used_percent, 18, color)
+    out.push(card_line(
+        "${bold(color, "MEM   ")}  ${mem_bar}  ${pad_left(format_percent(st.memory.used_percent), 6)}  ${dim(color, "${format_bytes(st.memory.used, binary)} / ${format_bytes(st.memory.total, binary)} (${st.memory.pressure})")}",
+        w,
+        color,
+    ))
+
+    // Disk
+    if !st.disks.is_empty() {
+        let d: DiskStatus = st.disks[0].clone()
+        let disk_bar: str = render_bar_colored(d.used_percent, 18, color)
+        out.push(card_line(
+            "${bold(color, "DISK  ")}  ${disk_bar}  ${pad_left(format_percent(d.used_percent), 6)}  ${dim(color, "${format_bytes(d.used, binary)} used · ${format_bytes(d.free, binary)} free")}",
+            w,
+            color,
+        ))
+    }
+
+    // Thermal / Battery
+    if st.thermal.available && st.thermal.cpu_temp_c > 0.0 {
+        let temp_u: u64 = st.thermal.cpu_temp_c.to_u64()
+        out.push(card_line("${bold(color, "TEMP  ")}  ${temp_u}°C", w, color))
+    }
+    if st.battery.present {
+        let state_s: str = if st.battery.charging { "charging" } else { "on battery" }
+        let cyc_s: str = if st.battery.cycle_count > 0 { " · ${st.battery.cycle_count} cycles" } else { "" }
+        out.push(card_line(
+            "${bold(color, "POWER ")}  ${st.battery.level_percent}% ${dim(color, "(${state_s}${cyc_s} · ${st.battery.capacity_percent}% cap · ${sanitize_terminal_text(st.battery.health)})")}",
+            w,
+            color,
+        ))
+    }
+
+    // Processes + Zombies
+    if !st.top_processes.is_empty() || st.zombie_count > 0 {
+        out.push(card_divider(w, color))
+        out.push(card_line(crimson(color, "TOP PROCESSES"), w, color))
+        if st.zombie_count > 0 {
+            let zline: str = yellow(color, "Zombies: ${st.zombie_count}")
+            for zp in st.zombie_parents {
+                zline.push(" · ${sanitize_terminal_text(zp.name)} (${zp.pid}) ×${zp.count}")
+            }
+            out.push(card_line(zline, w, color))
+        }
+        for p in st.top_processes {
+            let name_pad: str = pad_right(sanitize_terminal_text(p.name), 30)
+            out.push(card_line(
+                "${name_pad} ${pad_left(format_cpu_percent(p.cpu_percent), 7)}  ${dim(color, "pid ${p.pid}")}",
+                w,
+                color,
+            ))
+        }
+    }
+    out.push(card_bottom(w, color))
+    out
+}

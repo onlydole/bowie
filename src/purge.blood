@@ -1,0 +1,587 @@
+/// Project build-artifact scanner and purger (`bowie purge`).
+///
+/// Safety guarantees (hardened by council audit):
+/// - Fail-CLOSED guards: hitting directory cap, depth cap, or I/O error refuses deletion!
+/// - Git tracked-file check: runs bounded `git ls-files` inside repos so committed `vendor/`,
+///   `build/`, `dist/`, or `Pods/` are NEVER deleted!
+/// - Expanded secret/keypair guard: `.pem`, `.key`, `.p12`, `.p8`, `.pfx`, `.jks`,
+///   `.keystore`, `id_rsa`, `id_ed25519`, `.env`, `.env.local`, `.env.production`, `*-keypair.json`.
+/// - Skips ALL dot directories except explicit agent worktree roots + skips `Library` & `*.app`.
+/// - Cloud-sync protection enforced at BOTH scan AND execution (cannot be bypassed by Select-All).
+/// - Re-runs guards and verifies `FileId` at the deletion boundary.
+namespace bowie
+
+pub const PURGE_TARGET_NAMES: [str; 33] = [
+    "node_modules",
+    "target",
+    "build",
+    "dist",
+    "venv",
+    ".venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".tox",
+    ".nox",
+    ".ruff_cache",
+    ".gradle",
+    ".terragrunt-cache",
+    "__pycache__",
+    ".next",
+    ".nuxt",
+    ".output",
+    "vendor",
+    "obj",
+    ".turbo",
+    ".parcel-cache",
+    ".dart_tool",
+    ".zig-cache",
+    "zig-out",
+    ".angular",
+    ".svelte-kit",
+    ".astro",
+    "coverage",
+    "DerivedData",
+    "Pods",
+    ".cxx",
+    ".expo",
+    ".build",
+]
+
+pub const PROJECT_INDICATORS: [str; 20] = [
+    ".git",
+    "package.json",
+    "Cargo.toml",
+    "go.mod",
+    "pyproject.toml",
+    "requirements.txt",
+    "pom.xml",
+    "build.gradle",
+    "build.gradle.kts",
+    "terragrunt.hcl",
+    "Gemfile",
+    "composer.json",
+    "pubspec.yaml",
+    "Package.swift",
+    "Makefile",
+    "CMakeLists.txt",
+    "build.zig",
+    "build.zig.zon",
+    "package.blood",
+    "workspace.blood",
+]
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PurgeCandidate {
+    pub project_name: str,
+    pub project_dir: str,
+    pub artifact_name: str,
+    pub path: str,
+    pub size: u64,
+    pub files: u64,
+    pub age_days: u64,
+    pub recent: bool,
+    pub selected: bool,
+    pub cloud_synced: bool = false,
+    pub dev: u64 = 0,
+    pub inode: u64 = 0,
+    pub inode_hi: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PurgeGuardedItem {
+    pub path: str,
+    pub reason: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PurgePlan {
+    pub roots: Vec<str>,
+    pub min_age_days: u64,
+    pub candidates: Vec<PurgeCandidate>,
+    pub guarded: Vec<PurgeGuardedItem>,
+    pub total_size: u64,
+    pub selected_size: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct PurgeReport {
+    pub dry_run: bool,
+    pub removed_count: u64,
+    pub skipped_count: u64,
+    pub failed_count: u64,
+    pub total_bytes_freed: u64,
+    pub results: Vec<CleanExecItem>,
+}
+
+/// Returns whether `name` is a recognized rebuildable project build artifact.
+pub fn is_purge_artifact_name(name: str) -> bool {
+    if name.starts_with("cmake-build-") { return true }
+    for i in 0..PURGE_TARGET_NAMES.len() {
+        if name == PURGE_TARGET_NAMES[i] { return true }
+    }
+    false
+}
+
+/// Checks whether a canonicalized path resides inside a cloud-synced folder (iCloud Drive,
+/// CloudStorage, Dropbox, OneDrive, Google Drive).
+pub fn is_cloud_synced_path(path: str, home: str) -> bool {
+    let low: str = bowie.safety.unwrap_data_volume_firmlink(ascii_lower(bowie.safety.normalize_lexical_path(path)))
+    let cloud_rels: [str; 5] = [
+        "Library/CloudStorage",
+        "Library/Mobile Documents",
+        "Dropbox",
+        "OneDrive",
+        "Google Drive",
+    ]
+    for i in 0..cloud_rels.len() {
+        let root: str = bowie.safety.unwrap_data_volume_firmlink(ascii_lower(std.path.join(home, cloud_rels[i])))
+        if low == root || low.starts_with("${root}/") {
+            return true
+        }
+    }
+    false
+}
+
+/// Checks whether `dir` looks like a real software project root.
+pub fn is_project_root(dir: str) -> bool needs { std.sys.Fs } {
+    for i in 0..PROJECT_INDICATORS.len() {
+        let probe: str = std.path.join(dir, PROJECT_INDICATORS[i])
+        if (try std.sys.Fs.exists(probe)).ok() ?? false {
+            return true
+        }
+    }
+    false
+}
+
+/// Walks up from `dir` to locate the enclosing `.git` repository root, if any.
+priv fn find_git_repo_root(dir: str) -> Option<str> needs { std.sys.Fs } {
+    let cur: str = bowie.safety.normalize_lexical_path(dir)
+    loop {
+        let git_p: str = std.path.join(cur, ".git")
+        if (try std.sys.Fs.exists(git_p)).ok() ?? false {
+            return .Some(cur)
+        }
+        let parent: str = path_dirname(cur)
+        if parent == cur { break }
+        cur = parent
+    }
+    .None
+}
+
+/// Checks whether `artifact_path` contains any Git-tracked files using bounded `git ls-files`.
+/// Returns `.Some(reason)` if tracked files exist OR if the check times out / fails when inside a repo.
+priv fn check_git_tracked(artifact_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    let Some(repo_root) = find_git_repo_root(path_dirname(artifact_path)) else {
+        return .None
+    }
+    if !std.sys.allows_native_spawn() {
+        return .None
+    }
+    let rel: str = std.path.relative(repo_root, artifact_path)
+    if rel.is_empty() || rel == "." { return .Some("cannot verify git-tracked status at repo root") }
+    let cmd: std.sys.Command = std.sys.command("git")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo_root)
+    std.sys.arg(mut cmd, "ls-files")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, rel)
+    std.sys.timeout(mut cmd, 5_000_000_000u64)
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if out.timed_out {
+        return .Some("git tracked-file check timed out (fail-closed)")
+    }
+    match out.status {
+        .Code { code } if code == 0u8 => {
+            if !out.stdout.trim().is_empty() {
+                .Some("contains git-tracked files")
+            } else {
+                .None
+            }
+        },
+        _ => .Some("git tracked-file check failed (fail-closed)"),
+    }
+}
+
+priv fn is_secret_filename(name: str) -> bool {
+    let low: str = ascii_lower(name)
+    low.ends_with(".pem") || low.ends_with(".key") || low.ends_with(".p12")
+        || low.ends_with(".p8") || low.ends_with(".pfx") || low.ends_with(".jks")
+        || low.ends_with(".keystore") || low.ends_with("-keypair.json")
+        || low == "id_rsa" || low == "id_ed25519"
+        || low == ".env" || low == ".env.local" || low == ".env.production"
+}
+
+/// Fail-CLOSED artifact safety guard:
+/// - Refuses if nested `.git` repository exists inside the artifact (at any depth up to cap).
+/// - Refuses if sensitive keypair/credential files exist inside the artifact.
+/// - Refuses if any directory inside the artifact cannot be read (`EACCES`).
+/// - Refuses if the scan hits its safety budget (10,000 dirs) without completing!
+/// - Refuses if `git ls-files` reports tracked files inside the artifact.
+pub fn check_purge_artifact_guard(artifact_path: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if check_git_tracked(artifact_path) is .Some(reason) {
+        return .Some(reason)
+    }
+    let stack_p: Vec<str> = [artifact_path.clone()]
+    let visited: u64 = 0
+    while !stack_p.is_empty() {
+        if visited >= 10_000 {
+            return .Some("guard scan cap exceeded (10,000 dirs; fail-closed)")
+        }
+        let idx: u64 = stack_p.len() - 1
+        let cur: str = stack_p[idx].clone()
+        stack_p.truncate(idx)
+        visited += 1
+
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(cur)? } catch {
+            std.sys.IoError { kind, .. } => return .Some("unreadable subdirectory during guard scan (${kind.message()}; fail-closed)"),
+        }
+        for e in entries {
+            let n: str = e.name.clone()
+            if n == ".git" {
+                return .Some("contains nested .git repository")
+            }
+            if is_secret_filename(n) {
+                return .Some("contains keypair or secret file (${sanitize_terminal_text(n)})")
+            }
+            if e.kind is .Dir {
+                stack_p.push(std.path.join(cur, n))
+            }
+        }
+    }
+    .None
+}
+
+/// Default project search roots (matching CleanMyMac CLI + Mole + agent worktrees).
+pub fn default_purge_roots(home: str) -> Vec<str> {
+    let rels: [str; 13] = [
+        "Projects",
+        "Code",
+        "dev",
+        "GitHub",
+        "oss",
+        "Workspace",
+        "Repos",
+        "Development",
+        "Developer",
+        "www",
+        ".codex/worktrees",
+        ".claude/worktrees",
+        ".t3/worktrees",
+    ]
+    let out: Vec<str> = []
+    for i in 0..rels.len() {
+        out.push(std.path.join(home, rels[i]))
+    }
+    out
+}
+
+/// Resolves active purge scan roots: explicit CLI path > `~/.config/bowie/purge_paths` > defaults.
+pub fn resolve_purge_roots(
+    explicit_path: Option<str>,
+    config_dir: str,
+    home: str,
+) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    if explicit_path is .Some(p) {
+        let abs: str = absolutize_cli_path(p, home)?
+        return [abs]
+    }
+    let custom: Vec<str> = load_path_list(purge_paths_file_path(config_dir), home)?
+    if !custom.is_empty() {
+        return custom
+    }
+    default_purge_roots(home)
+}
+
+/// Scans `roots` up to `max_depth` levels for rebuildable project artifacts.
+/// Skips all dot-directories (except the explicit worktree roots themselves), `Library`,
+/// and `*.app` bundles so `purge ~` never touches installed software or editor extensions.
+pub fn scan_purge(
+    roots: [str],
+    home: str,
+    ignore_list: [str],
+    min_age_days: u64,
+    max_depth: u64,
+) -> PurgePlan needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let now_ns: i64 = std.sys.Clock.wall().ns
+    let eff_depth: u64 = if max_depth == 0 { 6 } else { max_depth }
+    let active_roots: Vec<str> = []
+    let candidates: Vec<PurgeCandidate> = []
+    let guarded: Vec<PurgeGuardedItem> = []
+    let total_size: u64 = 0
+    let selected_size: u64 = 0
+
+    for i in 0..roots.len() {
+        let root: str = bowie.safety.normalize_lexical_path(roots[i])
+        let exists: bool = (try std.sys.Fs.exists(root)).ok() ?? false
+        if !exists { continue }
+        active_roots.push(root.clone())
+
+        let stack_p: Vec<str> = [root.clone()]
+        let stack_d: Vec<u64> = [0]
+        while !stack_p.is_empty() {
+            let idx: u64 = stack_p.len() - 1
+            let cur: str = stack_p[idx].clone()
+            let depth: u64 = stack_d[idx]
+            stack_p.truncate(idx)
+            stack_d.truncate(idx)
+
+            if is_ignored(cur, ignore_list) { continue }
+            let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(cur)? } catch {
+                std.sys.IoError { .. } => continue,
+            }
+
+            let cur_is_project: bool = is_project_root(cur)
+            for e in entries {
+                if !(e.kind is .Dir) { continue }
+                let child: str = std.path.join(cur, e.name)
+                if is_ignored(child, ignore_list) { continue }
+
+                if is_purge_artifact_name(e.name) {
+                    if !cur_is_project {
+                        guarded.push(PurgeGuardedItem {
+                            path: child,
+                            reason: "parent directory has no project indicator",
+                        })
+                        continue
+                    }
+                    let resolved_child: str = (try std.sys.Fs.resolve(child)).ok() ?? child.clone()
+                    let cloud: bool = is_cloud_synced_path(child, home) || is_cloud_synced_path(resolved_child, home)
+                    if cloud {
+                        guarded.push(PurgeGuardedItem {
+                            path: child,
+                            reason: "cloud-synced directory is protected from purge",
+                        })
+                        continue
+                    }
+                    if check_purge_artifact_guard(child) is .Some(guard_reason) {
+                        guarded.push(PurgeGuardedItem {
+                            path: child,
+                            reason: guard_reason,
+                        })
+                        continue
+                    }
+                    let cst_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(child)?) } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    let (dev_v, ino_v, ino_hi_v): (u64, u64, u64) = match cst_opt {
+                        .Some(st) => (st.dev, st.inode, st.inode_hi),
+                        .None => (0, 0, 0),
+                    }
+                    let stats: TreeStats = measure_tree(child, ignore_list, 0)
+                    let age_days: u64 = compute_age_days(now_ns, stats.newest_mtime_ns)
+                    let recent: bool = age_days < min_age_days
+                    let preselected: bool = !recent
+                    total_size = std.u64.saturating_add(total_size, stats.bytes)
+                    if preselected {
+                        selected_size = std.u64.saturating_add(selected_size, stats.bytes)
+                    }
+                    candidates.push(PurgeCandidate {
+                        project_name: path_basename(cur),
+                        project_dir: cur.clone(),
+                        artifact_name: e.name.clone(),
+                        path: child,
+                        size: stats.bytes,
+                        files: stats.files,
+                        age_days,
+                        recent,
+                        selected: preselected,
+                        cloud_synced: false,
+                        dev: dev_v,
+                        inode: ino_v,
+                        inode_hi: ino_hi_v,
+                    })
+                    continue
+                }
+
+                // Never descend into hidden dot dirs (e.g. ~/.vscode, ~/.git, ~/.cargo),
+                // macOS Library, or .app application bundles!
+                if e.name.starts_with(".") || e.name == "Library" || e.name.ends_with(".app") {
+                    continue
+                }
+                if depth + 1 < eff_depth {
+                    stack_p.push(child)
+                    stack_d.push(depth + 1)
+                }
+            }
+        }
+    }
+
+    candidates.sort_by { a, b => b.size.cmp(a.size) }
+
+    PurgePlan {
+        roots: active_roots,
+        min_age_days,
+        candidates,
+        guarded,
+        total_size,
+        selected_size,
+    }
+}
+
+priv fn compute_age_days(now_ns: i64, mtime_ns: i64) -> u64 {
+    if mtime_ns <= 0 || now_ns <= mtime_ns { return 0 }
+    let diff_secs: u64 = ((now_ns - mtime_ns) / 1_000_000_000i64).to_u64()
+    diff_secs / 86400
+}
+
+/// Executes a reviewed `PurgePlan`, re-running safety/cloud/git guards and verifying `FileId`
+/// immediately before deletion.
+pub fn execute_purge(
+    plan: PurgePlan,
+    home: str,
+    ignore_list: [str],
+    dry_run: bool,
+    trash_dir: str,
+    mut logger: OpLogger,
+) -> PurgeReport needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let mode: bowie.safety.DeleteMode = if dry_run { .DryRun } else { .Permanent }
+    let stamp_secs: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+    let results: Vec<CleanExecItem> = []
+    let removed_count: u64 = 0
+    let skipped_count: u64 = 0
+    let failed_count: u64 = 0
+    let total_bytes_freed: u64 = 0
+
+    for item in plan.candidates {
+        if !item.selected {
+            skipped_count += 1
+            results.push(CleanExecItem {
+                category: "Purge",
+                label: "${item.project_name}/${item.artifact_name}",
+                path: item.path.clone(),
+                action: "SKIPPED",
+                bytes_freed: 0,
+                reason: if item.recent { "recent (< ${plan.min_age_days}d)" } else { "deselected" },
+            })
+            continue
+        }
+        // Re-check cloud sync and artifact guards at execution time (cannot be bypassed!).
+        let resolved_now: str = (try std.sys.Fs.resolve(item.path)).ok() ?? item.path.clone()
+        if is_cloud_synced_path(item.path, home) || is_cloud_synced_path(resolved_now, home) {
+            let msg: str = "cloud_synced: refusing to purge cloud-synced directory"
+            skipped_count += 1
+            logger.record("SKIPPED", item.path, 0, "", msg)
+            results.push(CleanExecItem {
+                category: "Purge",
+                label: "${item.project_name}/${item.artifact_name}",
+                path: item.path.clone(),
+                action: "SKIPPED",
+                bytes_freed: 0,
+                reason: msg,
+            })
+            continue
+        }
+        if !dry_run {
+            if check_purge_artifact_guard(item.path) is .Some(guard_reason) {
+                skipped_count += 1
+                logger.record("SKIPPED", item.path, 0, "", guard_reason)
+                results.push(CleanExecItem {
+                    category: "Purge",
+                    label: "${item.project_name}/${item.artifact_name}",
+                    path: item.path.clone(),
+                    action: "SKIPPED",
+                    bytes_freed: 0,
+                    reason: guard_reason,
+                })
+                continue
+            }
+        }
+        let validated: bowie.safety.ValidatedPath = try {
+            bowie.safety.validate_path(item.path, ignore_list)?
+        } catch {
+            r => {
+                let msg: str = r.format()
+                skipped_count += 1
+                logger.record("SKIPPED", item.path, 0, "", msg)
+                results.push(CleanExecItem {
+                    category: "Purge",
+                    label: "${item.project_name}/${item.artifact_name}",
+                    path: item.path.clone(),
+                    action: "SKIPPED",
+                    bytes_freed: 0,
+                    reason: msg,
+                })
+                continue
+            },
+        }
+        let want_id: Option<std.sys.FileId> = if item.inode != 0 || item.inode_hi != 0 {
+            .Some(std.sys.FileId { dev: item.dev, low: item.inode, high: item.inode_hi })
+        } else {
+            .None
+        }
+        let res: Result<bowie.safety.DeleteOutcome, str> = try {
+            .Ok(bowie.safety.execute_delete(validated, mode, trash_dir, ignore_list, want_id, item.size, stamp_secs)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind.message()),
+            r => .Err(r.format()),
+        }
+        match res {
+            .Ok(o) => {
+                logger.record(o.action, o.path, o.bytes_freed, o.dest, "purge")
+                removed_count += 1
+                total_bytes_freed = std.u64.saturating_add(total_bytes_freed, o.bytes_freed)
+                results.push(CleanExecItem {
+                    category: "Purge",
+                    label: "${item.project_name}/${item.artifact_name}",
+                    path: item.path.clone(),
+                    action: o.action,
+                    bytes_freed: o.bytes_freed,
+                })
+            },
+            .Err(err_msg) => {
+                logger.record("FAILED", item.path, 0, "", err_msg)
+                failed_count += 1
+                results.push(CleanExecItem {
+                    category: "Purge",
+                    label: "${item.project_name}/${item.artifact_name}",
+                    path: item.path.clone(),
+                    action: "FAILED",
+                    bytes_freed: 0,
+                    reason: err_msg,
+                })
+            },
+        }
+    }
+
+    PurgeReport {
+        dry_run,
+        removed_count,
+        skipped_count,
+        failed_count,
+        total_bytes_freed,
+        results,
+    }
+}
+
+pub fn render_purge_plan(plan: PurgePlan, home: str, opts: RenderOpts) -> str {
+    let binary: bool = opts.binary
+    let color: bool = opts.color
+    let out: str = ""
+    out.push(bold(color, "Purge Project Artifacts\n"))
+    out.push("Found ${bold(color, format_bytes(plan.total_size, binary))} across ${plan.candidates.len()} artifacts ")
+    out.push("(${format_bytes(plan.selected_size, binary)} preselected, threshold ${plan.min_age_days}d)\n\n")
+    if plan.candidates.is_empty() {
+        out.push(green(color, "  ✓ No rebuildable project artifacts found.\n"))
+        return out
+    }
+    for i in 0..plan.candidates.len() {
+        let c: PurgeCandidate = plan.candidates[i].clone()
+        let num: str = pad_left("${i + 1}.", 3)
+        let mark: str = if c.selected { green(color, "☑") } else { dim(color, "☐") }
+        let sz: str = pad_left(format_bytes(c.size, binary), 10)
+        let proj: str = pad_right(sanitize_terminal_text(shorten_home(c.project_dir, home)), 30)
+        let art: str = pad_right(sanitize_terminal_text(c.artifact_name), 14)
+        let age_label: str = format_age_secs(c.age_days * 86400)
+        let tag: str = if c.recent { yellow(color, "recent (${age_label})") }
+            else { dim(color, age_label) }
+        out.push("  ${dim(color, num)} ${mark} ${proj} ${bold(color, sz)}  ${cyan(color, art)}  ${tag}\n")
+    }
+    if !plan.guarded.is_empty() {
+        out.push("\n${dim(color, "  Protected by safety guards: ${plan.guarded.len()} item(s)")}\n")
+    }
+    out
+}

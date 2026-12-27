@@ -1,0 +1,176 @@
+/// Pure-Blood Mach-O Universal ("fat") binary inspector (`bowie slim`).
+///
+/// Parses Mach-O universal headers (`0xCAFEBABE` / `0xBEBAFECA`, plus 64-bit `0xCAFEBABF` /
+/// `0xBFBAFECA`) directly in Blood without spawning `lipo` or `file`, measuring exact
+/// reclaimable `x86_64` slice sizes inside universal macOS app bundles (read-only inspector).
+namespace bowie
+
+// CPU_TYPE_X86_64 = 0x01000007, CPU_TYPE_ARM64 = 0x0100000C
+priv const CPU_TYPE_X86_64: u32 = 0x0100_0007u32
+priv const CPU_TYPE_ARM64: u32 = 0x0100_000Cu32
+
+@derive(std.Json, std.Eq, std.Show, Copy)
+pub struct FatSliceInfo {
+    pub is_universal: bool = false,
+    pub has_arm64: bool = false,
+    pub has_x86_64: bool = false,
+    pub x86_64_bytes: u64 = 0,
+    pub arm64_bytes: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SlimCandidate {
+    pub app_name: str,
+    pub bundle_id: str,
+    pub app_path: str,
+    pub binary_path: str,
+    pub x86_64_bytes: u64,
+    pub arm64_bytes: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct SlimReport {
+    pub read_only: bool = true,
+    pub total_reclaimable_bytes: u64 = 0,
+    pub candidates: Vec<SlimCandidate>,
+}
+
+priv fn read_u32_be(b: [u8], off: u64) -> u32 {
+    if off + 4 > b.len() { return 0u32 }
+    (b[off].to_u32() << 24u32)
+        | (b[off + 1].to_u32() << 16u32)
+        | (b[off + 2].to_u32() << 8u32)
+        | b[off + 3].to_u32()
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    if off + 4 > b.len() { return 0u32 }
+    b[off].to_u32()
+        | (b[off + 1].to_u32() << 8u32)
+        | (b[off + 2].to_u32() << 16u32)
+        | (b[off + 3].to_u32() << 24u32)
+}
+
+priv fn read_u64_be(b: [u8], off: u64) -> u64 {
+    if off + 8 > b.len() { return 0 }
+    (read_u32_be(b, off).to_u64() << 32u64) | read_u32_be(b, off + 4).to_u64()
+}
+
+priv fn read_u64_le(b: [u8], off: u64) -> u64 {
+    if off + 8 > b.len() { return 0 }
+    read_u32_le(b, off).to_u64() | (read_u32_le(b, off + 4).to_u64() << 32u64)
+}
+
+/// Parses the first bytes of a Mach-O universal binary header (supports 32-bit and 64-bit
+/// fat headers in either byte order). Pure function — zero I/O, zero unsafe.
+pub fn parse_macho_fat_header(header: [u8]) -> FatSliceInfo {
+    if header.len() < 8 { return FatSliceInfo {} }
+    let magic_be: u32 = read_u32_be(header, 0)
+    let is_fat32_be: bool = magic_be == 0xCAFE_BABEu32
+    let is_fat32_le: bool = magic_be == 0xBEBA_FECAu32
+    let is_fat64_be: bool = magic_be == 0xCAFE_BABFu32
+    let is_fat64_le: bool = magic_be == 0xBFBA_FECAu32
+    if !is_fat32_be && !is_fat32_le && !is_fat64_be && !is_fat64_le {
+        return FatSliceInfo {}
+    }
+    let big_endian: bool = is_fat32_be || is_fat64_be
+    let is_64: bool = is_fat64_be || is_fat64_le
+    let nfat: u64 = (if big_endian { read_u32_be(header, 4) } else { read_u32_le(header, 4) }).to_u64()
+    if nfat == 0 || nfat > 32 {
+        return FatSliceInfo {}
+    }
+    let stride: u64 = if is_64 { 32 } else { 20 }
+    let info: FatSliceInfo = FatSliceInfo {}
+    for i in 0..nfat {
+        let base: u64 = 8 + i * stride
+        if base + stride > header.len() { break }
+        let cputype: u32 = if big_endian { read_u32_be(header, base) } else { read_u32_le(header, base) }
+        let slice_sz: u64 = if is_64 {
+            if big_endian { read_u64_be(header, base + 16) } else { read_u64_le(header, base + 16) }
+        } else {
+            (if big_endian { read_u32_be(header, base + 12) } else { read_u32_le(header, base + 12) }).to_u64()
+        }
+        if cputype == CPU_TYPE_X86_64 {
+            info.has_x86_64 = true
+            info.x86_64_bytes = std.u64.saturating_add(info.x86_64_bytes, slice_sz)
+        } else if cputype == CPU_TYPE_ARM64 {
+            info.has_arm64 = true
+            info.arm64_bytes = std.u64.saturating_add(info.arm64_bytes, slice_sz)
+        }
+    }
+    info.is_universal = info.has_arm64 && info.has_x86_64
+    info
+}
+
+/// Inspects a single binary file's first 4 KiB for Mach-O universal slices.
+pub fn inspect_binary_fat_header(path: str) -> FatSliceInfo needs { std.sys.Fs } {
+    let fd: std.os.Fd = try { std.sys.Fs.open(path, std.sys.OpenHow.Read)? } catch {
+        std.sys.IoError { .. } => return FatSliceInfo {},
+    }
+    defer std.sys.close_quiet(move fd)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4096)
+    let _ = try { std.sys.Fs.read_some(fd, mut buf)? } catch {
+        std.sys.IoError { .. } => return FatSliceInfo {},
+    }
+    parse_macho_fat_header(buf.view_of())
+}
+
+/// Scans `/Applications` and `~/Applications` for universal (arm64 + x86_64) apps
+/// eligible for Apple Silicon slice thinning, reporting exact reclaimable Intel slice bytes.
+pub fn scan_slim(home: str) -> SlimReport needs { std.sys.Fs, std.sys.Process } {
+    let apps: Vec<InstalledApp> = discover_installed_apps(home, [], false)
+    let candidates: Vec<SlimCandidate> = []
+    let total: u64 = 0
+    for app in apps {
+        if app.protected || !app.official_uninstaller.is_empty() { continue }
+        // Skip App Store apps (presence of `_MASReceipt/receipt`).
+        let mas_receipt: str = std.path.join(app.path, "Contents/_MASReceipt/receipt")
+        if (try std.sys.Fs.exists(mas_receipt)).ok() ?? false { continue }
+        let macos_dir: str = std.path.join(app.path, "Contents/MacOS")
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(macos_dir)? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        for e in entries {
+            if !(e.kind is .File) { continue }
+            let bin_path: str = std.path.join(macos_dir, e.name)
+            let info: FatSliceInfo = inspect_binary_fat_header(bin_path)
+            if info.is_universal && info.x86_64_bytes > 0 {
+                total = std.u64.saturating_add(total, info.x86_64_bytes)
+                candidates.push(SlimCandidate {
+                    app_name: app.name.clone(),
+                    bundle_id: app.bundle_id.clone(),
+                    app_path: app.path.clone(),
+                    binary_path: bin_path,
+                    x86_64_bytes: info.x86_64_bytes,
+                    arm64_bytes: info.arm64_bytes,
+                })
+            }
+        }
+    }
+    candidates.sort_by { a, b => b.x86_64_bytes.cmp(a.x86_64_bytes) }
+    SlimReport {
+        read_only: true,
+        total_reclaimable_bytes: total,
+        candidates,
+    }
+}
+
+pub fn render_slim_report(rep: SlimReport, opts: RenderOpts) -> str {
+    let binary: bool = opts.binary
+    let color: bool = opts.color
+    let out: str = ""
+    out.push(bold(color, "Universal App Slim Analysis (Read-Only Inspector)\n"))
+    out.push("Found ${bold(color, format_bytes(rep.total_reclaimable_bytes, binary))} of x86_64 slices across ${rep.candidates.len()} universal binaries\n\n")
+    if rep.candidates.is_empty() {
+        out.push(green(color, "  ✓ No slimming candidates found.\n"))
+        return out
+    }
+    for i in 0..rep.candidates.len() {
+        let c: SlimCandidate = rep.candidates[i].clone()
+        let num: str = pad_left("${i + 1}.", 3)
+        let name: str = pad_right(sanitize_terminal_text(c.app_name), 28)
+        let sz: str = pad_left(format_bytes(c.x86_64_bytes, binary), 10)
+        out.push("  ${dim(color, num)} ${name} ${bold(color, sz)} x86_64  ${dim(color, sanitize_terminal_text(c.bundle_id))}\n")
+    }
+    out
+}

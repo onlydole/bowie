@@ -1,0 +1,270 @@
+/// Safe, bounded system optimization and maintenance engine (`bowie optimize`).
+///
+/// Safety guarantees (hardened by council audit):
+/// - NEVER synthesizes artificial memory pressure (`memory_pressure -l warn` removed!).
+/// - NEVER thins Time Machine local snapshots in `optimize all`; snapshot thinning requires
+///   explicit `optimize purgeable --confirm-snapshots` so recovery snapshots are never lost!
+/// - Uses absolute OS utility paths, bounded timeouts, and logs every task outcome.
+namespace bowie
+
+@derive(std.Eq, std.Show, Copy)
+pub enum OptimizeTarget {
+    All,
+    Dns,
+    Caches,
+    Purgeable,
+}
+
+pub fn parse_optimize_target(text: str) -> Option<OptimizeTarget> {
+    let low: str = ascii_lower(text.trim())
+    if low == "" || low == "all" { .Some(.All) }
+    else if low == "dns" || low == "network" { .Some(.Dns) }
+    else if low == "caches" || low == "quicklook" || low == "fonts" { .Some(.Caches) }
+    else if low == "purgeable" || low == "snapshots" { .Some(.Purgeable) }
+    else { .None }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct OptimizeTaskResult {
+    pub task: str,
+    pub status: str,
+    pub detail: str,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct OptimizeReport {
+    pub dry_run: bool,
+    pub target: str,
+    pub applied: u64,
+    pub skipped: u64,
+    pub unavailable: u64,
+    pub results: Vec<OptimizeTaskResult>,
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub struct OptimizeOptions {
+    pub dry_run: bool = false,
+    pub confirm_snapshots: bool = false,
+}
+
+priv enum CmdRunResult {
+    Ok { stdout: str },
+    TimedOut,
+    Failed { detail: str },
+}
+
+priv fn run_opt_cmd(program: str, args: [str]) -> CmdRunResult needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(program)
+    for i in 0..args.len() { std.sys.arg(mut cmd, args[i]) }
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+    let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { kind, .. } => return .Failed { detail: kind.message() },
+    }
+    if out.timed_out { return .TimedOut }
+    match out.status {
+        .Code { code } if code == 0u8 => .Ok { stdout: out.stdout },
+        .Code { code } => {
+            let err_snip: str = sanitize_terminal_text(out.stderr.trim())
+            if err_snip.is_empty() {
+                .Failed { detail: "exited with status ${code}" }
+            } else {
+                .Failed { detail: "exit ${code}: ${err_snip}" }
+            }
+        },
+        _ => .Failed { detail: "terminated by signal" },
+    }
+}
+
+/// Runs bounded system maintenance tasks according to `target`, `opts`, and current OS.
+pub fn run_optimize(
+    target: OptimizeTarget,
+    opts: OptimizeOptions,
+    mut logger: OpLogger,
+) -> OptimizeReport needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let is_mac: bool = std.os.target() is .MacOs
+    let results: Vec<OptimizeTaskResult> = []
+    let applied: u64 = 0
+    let skipped: u64 = 0
+    let unavailable: u64 = 0
+
+    let want_dns: bool = (target is .All) || (target is .Dns)
+    let want_caches: bool = (target is .All) || (target is .Caches)
+    let want_purgeable: bool = target is .Purgeable
+
+    // 1. Refresh DNS resolver cache
+    if want_dns {
+        if opts.dry_run {
+            skipped += 1
+            logger.record("DRY_RUN", "optimize:dns", 0, "", "would flush DNS cache")
+            results.push(OptimizeTaskResult { task: "DNS cache refresh", status: "dry-run", detail: "would flush resolver cache" })
+        } else if is_mac {
+            match run_opt_cmd("/usr/bin/dscacheutil", ["-flushcache"]) {
+                .Ok { .. } => {
+                    applied += 1
+                    logger.record("REBUILT", "optimize:dns", 0, "", "flushed dscacheutil (mDNSResponder HUP requires sudo)")
+                    results.push(OptimizeTaskResult {
+                        task: "DNS cache refresh",
+                        status: "applied",
+                        detail: "flushed dscacheutil (run `sudo killall -HUP mDNSResponder` for full resolver reset)",
+                    })
+                },
+                .TimedOut => {
+                    unavailable += 1
+                    logger.record("SKIPPED", "optimize:dns", 0, "", "dscacheutil timed out")
+                    results.push(OptimizeTaskResult { task: "DNS cache refresh", status: "timed-out", detail: "dscacheutil timed out" })
+                },
+                .Failed { detail } => {
+                    unavailable += 1
+                    logger.record("SKIPPED", "optimize:dns", 0, "", detail)
+                    results.push(OptimizeTaskResult { task: "DNS cache refresh", status: "unavailable", detail })
+                },
+            }
+        } else {
+            match run_opt_cmd("resolvectl", ["flush-caches"]) {
+                .Ok { .. } => {
+                    applied += 1
+                    logger.record("REBUILT", "optimize:dns", 0, "", "flushed systemd-resolved DNS cache")
+                    results.push(OptimizeTaskResult { task: "DNS cache refresh", status: "applied", detail: "flushed systemd-resolved" })
+                },
+                .TimedOut => {
+                    unavailable += 1
+                    logger.record("SKIPPED", "optimize:dns", 0, "", "resolvectl timed out")
+                    results.push(OptimizeTaskResult { task: "DNS cache refresh", status: "timed-out", detail: "resolvectl timed out" })
+                },
+                .Failed { detail } => {
+                    unavailable += 1
+                    logger.record("SKIPPED", "optimize:dns", 0, "", detail)
+                    results.push(OptimizeTaskResult { task: "DNS cache refresh", status: "unavailable", detail: "resolvectl unavailable (${detail})" })
+                },
+            }
+        }
+    }
+
+    // 2. Refresh QuickLook thumbnails (macOS) / Fontconfig cache (Linux)
+    if want_caches {
+        if opts.dry_run {
+            skipped += 1
+            let desc: str = if is_mac { "would reset QuickLook thumbnail cache" } else { "would rebuild fontconfig cache" }
+            logger.record("DRY_RUN", "optimize:caches", 0, "", desc)
+            results.push(OptimizeTaskResult {
+                task: if is_mac { "QuickLook thumbnail cache" } else { "Fontconfig cache" },
+                status: "dry-run",
+                detail: desc,
+            })
+        } else if is_mac {
+            match run_opt_cmd("/usr/bin/qlmanage", ["-r", "cache"]) {
+                .Ok { .. } => {
+                    applied += 1
+                    logger.record("REBUILT", "optimize:caches", 0, "", "reset qlmanage thumbnail cache")
+                    results.push(OptimizeTaskResult { task: "QuickLook thumbnail cache", status: "applied", detail: "reset qlmanage thumbnail cache" })
+                },
+                .TimedOut => {
+                    unavailable += 1
+                    logger.record("SKIPPED", "optimize:caches", 0, "", "qlmanage timed out")
+                    results.push(OptimizeTaskResult { task: "QuickLook thumbnail cache", status: "timed-out", detail: "qlmanage timed out" })
+                },
+                .Failed { detail } => {
+                    unavailable += 1
+                    logger.record("SKIPPED", "optimize:caches", 0, "", detail)
+                    results.push(OptimizeTaskResult { task: "QuickLook thumbnail cache", status: "unavailable", detail })
+                },
+            }
+        } else {
+            match run_opt_cmd("fc-cache", ["-f"]) {
+                .Ok { .. } => {
+                    applied += 1
+                    logger.record("REBUILT", "optimize:caches", 0, "", "rebuilt fontconfig cache")
+                    results.push(OptimizeTaskResult { task: "Fontconfig cache", status: "applied", detail: "rebuilt fontconfig cache" })
+                },
+                .TimedOut => {
+                    unavailable += 1
+                    logger.record("SKIPPED", "optimize:caches", 0, "", "fc-cache timed out")
+                    results.push(OptimizeTaskResult { task: "Fontconfig cache", status: "timed-out", detail: "fc-cache timed out" })
+                },
+                .Failed { detail } => {
+                    unavailable += 1
+                    logger.record("SKIPPED", "optimize:caches", 0, "", detail)
+                    results.push(OptimizeTaskResult { task: "Fontconfig cache", status: "unavailable", detail: "fc-cache unavailable (${detail})" })
+                },
+            }
+        }
+    }
+
+    // 3. APFS local snapshot thinning — NEVER part of `all`; requires explicit `--confirm-snapshots`.
+    if want_purgeable {
+        if !is_mac {
+            skipped += 1
+            logger.record("SKIPPED", "optimize:purgeable", 0, "", "APFS local snapshot thinning is macOS-only")
+            results.push(OptimizeTaskResult {
+                task: "Thin APFS local snapshots",
+                status: "skipped",
+                detail: "APFS snapshot thinning applies to macOS only",
+            })
+        } else if opts.dry_run || !opts.confirm_snapshots {
+            skipped += 1
+            let reason: str = if opts.dry_run {
+                "would thin local Time Machine snapshots (requires --confirm-snapshots)"
+            } else {
+                "refused without --confirm-snapshots (preserves Time Machine recovery snapshots)"
+            }
+            logger.record(if opts.dry_run { "DRY_RUN" } else { "SKIPPED" }, "optimize:purgeable", 0, "", reason)
+            results.push(OptimizeTaskResult {
+                task: "Thin APFS local snapshots",
+                status: if opts.dry_run { "dry-run" } else { "skipped" },
+                detail: reason,
+            })
+        } else {
+            match run_opt_cmd("/usr/bin/tmutil", ["thinlocalsnapshots", "/", "5000000000", "2"]) {
+                .Ok { .. } => {
+                    applied += 1
+                    logger.record("REBUILT", "optimize:purgeable", 0, "", "thinned APFS local snapshots")
+                    results.push(OptimizeTaskResult {
+                        task: "Thin APFS local snapshots",
+                        status: "applied",
+                        detail: "thinned local APFS snapshots (urgency 2)",
+                    })
+                },
+                .TimedOut => {
+                    unavailable += 1
+                    logger.record("SKIPPED", "optimize:purgeable", 0, "", "tmutil timed out")
+                    results.push(OptimizeTaskResult { task: "Thin APFS local snapshots", status: "timed-out", detail: "tmutil timed out" })
+                },
+                .Failed { detail } => {
+                    unavailable += 1
+                    logger.record("SKIPPED", "optimize:purgeable", 0, "", detail)
+                    results.push(OptimizeTaskResult { task: "Thin APFS local snapshots", status: "unavailable", detail })
+                },
+            }
+        }
+    }
+
+    let target_name: str = match target {
+        .All => "all",
+        .Dns => "dns",
+        .Caches => "caches",
+        .Purgeable => "purgeable",
+    }
+    OptimizeReport {
+        dry_run: opts.dry_run,
+        target: target_name,
+        applied,
+        skipped,
+        unavailable,
+        results,
+    }
+}
+
+pub fn render_optimize_report(rep: OptimizeReport, color: bool) -> str {
+    let out: str = ""
+    let title: str = if rep.dry_run { "Optimize Dry-Run Preview (${rep.target})" } else { "Optimization Complete (${rep.target})" }
+    out.push(bold(color, "${title}\n\n"))
+    for r in rep.results {
+        let icon: str = if r.status == "applied" { green(color, "✓") }
+            else if r.status == "dry-run" { yellow(color, "◎") }
+            else if r.status == "skipped" { dim(color, "○") }
+            else { red(color, "·") }
+        out.push("  ${icon} ${pad_right(r.task, 28)} ${dim(color, sanitize_terminal_text(r.detail))}\n")
+    }
+    out.push("\nApplied: ${rep.applied} · Skipped: ${rep.skipped} · Unavailable: ${rep.unavailable}\n")
+    out
+}

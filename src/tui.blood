@@ -1,0 +1,347 @@
+/// Interactive terminal UI, confirmation prompts, numbered checklist reviewer (with range
+/// toggles), cached disk explorer, history renderer, banner, and cat easter egg.
+namespace bowie
+
+/// Writes text to stdout without crashing on broken pipe.
+pub fn write_out_str(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out_no_sigpipe(text)?
+}
+
+/// Reads a single trimmed line from stdin; drains past 4096 bytes up to `\n` so an oversized
+/// input line can NEVER spill a trailing `y` into the next confirmation prompt!
+pub fn read_stdin_line() -> Option<str> needs { std.sys.Stdio } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
+    let saw_any: bool = false
+    loop {
+        let one: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1)
+        let got: u64 = (try std.sys.Stdio.read_in_max(mut one, 1)).ok() ?? 0
+        if got == 0 {
+            if !saw_any { return .None }
+            break
+        }
+        saw_any = true
+        let b: u8 = one.view_of()[0]
+        if b == '\n' { break }
+        if b != '\r' && buf.len() < 4096 {
+            buf.push_byte(b)
+        }
+    }
+    .Some((buf.to_str() ?? "").trim())
+}
+
+/// Renders the `bowie` Blood Crimson & Rounded Card welcome banner.
+pub fn render_banner(version: str, color: bool) -> str {
+    let w: u64 = 72
+    let out: str = "\n"
+    out.push(card_top("bowie ${version}", w, color))
+    out.push(card_line("${bold(color, "written in blood")} ${dim(color, "· zero GC · zero telemetry · 6-layer safety")}", w, color))
+    out.push(card_line(dim(color, "daily diagnostics & precision cleanup for macOS and Linux"), w, color))
+    out.push(card_bottom(w, color))
+    out.push("\n")
+    out
+}
+
+/// Fields for a Blood Crimson rounded summary card (avoids adjacent positional strings).
+pub struct SummaryCard {
+    pub title: str,
+    pub headline: str,
+    pub detail: str,
+    pub hint: str,
+}
+
+/// Renders a compact Blood Crimson rounded summary card with an optional next-step hint.
+pub fn render_summary_card(card: SummaryCard, color: bool) -> str {
+    let w: u64 = 72
+    let out: str = "\n"
+    out.push(card_top(card.title, w, color))
+    out.push(card_line(card.headline, w, color))
+    if !card.detail.is_empty() {
+        out.push(card_line(dim(color, card.detail), w, color))
+    }
+    if !card.hint.is_empty() {
+        out.push(card_divider(w, color))
+        out.push(card_line(dim(color, card.hint), w, color))
+    }
+    out.push(card_bottom(w, color))
+    out
+}
+
+/// Prints a subtle transient scan indicator to stderr when running on an interactive TTY.
+pub fn scan_progress_start(label: str, color: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes(dim(color, "▸ ${label}..."))?
+}
+
+/// Clears the transient scan indicator line on stderr.
+pub fn scan_progress_clear() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_err_bytes("\r\x1b[K")?
+}
+
+/// Interactive numbered application picker for `bowie uninstall` on a TTY.
+pub fn pick_uninstall_app(apps: [InstalledApp], opts: RenderOpts) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let color: bool = opts.color
+    let binary: bool = opts.binary
+    if apps.is_empty() {
+        write_out_str(dim(color, "No applications discovered.\n"))?
+        return .None
+    }
+    let w: u64 = 72
+    write_out_str("\n${card_top("bowie uninstall · ${apps.len()} applications", w, color)}")?
+    for i in 0..apps.len() {
+        let a: InstalledApp = apps[i].clone()
+        let prot_tag: str = if a.protected { red(color, " [protected]") }
+            else if !a.official_uninstaller.is_empty() { yellow(color, " [official uninstaller]") }
+            else { "" }
+        let idx_s: str = dim(color, pad_left("${i + 1}.", 3))
+        let name_s: str = pad_right(sanitize_terminal_text(a.name), 26)
+        let sz_s: str = pad_left(format_bytes(a.size, binary), 10)
+        write_out_str("  ${idx_s} ${name_s} ${sz_s}  ${dim(color, sanitize_terminal_text(a.bundle_id))}${prot_tag}\n")?
+    }
+    write_out_str("\n${dim(color, "Select app [1-${apps.len()} or q to cancel]: ")}")?
+    let line: str = match read_stdin_line() {
+        .Some(s) => ascii_lower(s),
+        .None => return .None,
+    }
+    if line.is_empty() || line == "q" || line == "quit" || line == "cancel" {
+        return .None
+    }
+    if (try std.num.parse_u64(line)).ok() is .Some(n) {
+        if n >= 1 && n <= apps.len() {
+            let picked: InstalledApp = apps[n - 1].clone()
+            if !picked.bundle_id.is_empty() { return .Some(picked.bundle_id) }
+            return .Some(picked.name)
+        }
+    }
+    write_out_str(dim(color, "Invalid selection. Cancelled.\n"))?
+    .None
+}
+
+/// Renders the `bowie cat` terminal companion.
+pub fn render_cat(color: bool) -> str {
+    let out: str = "\n"
+    out.push(crimson(color, "      /\\_/\\  \n"))
+    out.push(crimson(color, "     ( o.o )  "))
+    out.push(bold(color, "meow. daily diagnostics clear — no blockages.\n"))
+    out.push(crimson(color, "      > ^ <   "))
+    out.push(dim(color, "bowie · written in blood · zero GC · zero telemetry\n\n"))
+    out
+}
+
+/// Prompts for explicit confirmation before executing destructive actions.
+/// Defaults to `false` on EOF or non-yes input so mistakes never delete files.
+pub fn confirm_destructive(prompt: str, color: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    write_out_str("${yellow(color, sanitize_terminal_text(prompt))} [y/N]: ")?
+    let ans: str = match read_stdin_line() {
+        .Some(s) => ascii_lower(s),
+        .None => return false,
+    }
+    ans == "y" || ans == "yes"
+}
+
+/// Pauses before returning to the interactive main menu so output stays readable.
+pub fn pause_for_enter(color: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    write_out_str("\n${dim(color, "Press Enter to return to menu...")}")?
+    let _ = read_stdin_line()
+}
+
+/// Interactive checklist review: toggle by 1-based number (`1 3`) or range (`1-4`),
+/// select all (`a`), select none (`n`), confirm (`y`), or cancel (`q`).
+pub fn review_selection(
+    labels: [str],
+    mut selected: Vec<bool>,
+    color: bool,
+) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if labels.is_empty() { return false }
+    loop {
+        let count: u64 = 0
+        for i in 0..selected.len() {
+            if selected[i] { count += 1 }
+        }
+        write_out_str("\n${bold(color, "${count}/${selected.len()} selected")}  ")?
+        write_out_str(dim(color, "[1-${selected.len()} or 1-3 toggle · a all · n none · y confirm · q cancel]: "))?
+        let line: str = match read_stdin_line() {
+            .Some(s) => ascii_lower(s),
+            .None => return false,
+        }
+        if line == "q" || line == "quit" || line == "cancel" { return false }
+        if line == "y" || line == "yes" { return count > 0 }
+        if line == "a" || line == "all" {
+            for elem in mut selected { elem = true }
+            print_selection_summary(labels, selected.view_of(), color)?
+            continue
+        }
+        if line == "n" || line == "none" {
+            for elem in mut selected { elem = false }
+            print_selection_summary(labels, selected.view_of(), color)?
+            continue
+        }
+        let tokens: Vec<str> = std.text.split_whitespace(line)
+        let changed: bool = false
+        for tok in tokens {
+            if (try tok.find("-")).ok() is .Some(dash) {
+                let lo_s: str = tok[0..dash].clone()
+                let hi_s: str = tok[dash + 1..].clone()
+                if (try std.num.parse_u64(lo_s)).ok() is .Some(lo) {
+                    if (try std.num.parse_u64(hi_s)).ok() is .Some(hi) {
+                        if lo >= 1 && hi >= lo && hi <= selected.len() {
+                            for n in lo..=hi {
+                                selected[n - 1] = !selected[n - 1]
+                                changed = true
+                            }
+                        }
+                    }
+                }
+            } else if (try std.num.parse_u64(tok)).ok() is .Some(n) {
+                if n >= 1 && n <= selected.len() {
+                    selected[n - 1] = !selected[n - 1]
+                    changed = true
+                }
+            }
+        }
+        if changed {
+            print_selection_summary(labels, selected.view_of(), color)?
+        } else if !line.is_empty() {
+            write_out_str(dim(color, "  Enter item numbers (e.g. '1 3' or '1-4'), 'a', 'n', 'y', or 'q'.\n"))?
+        }
+    }
+}
+
+priv fn print_selection_summary(labels: [str], selected: [bool], color: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for i in 0..labels.len() {
+        let mark: str = if selected[i] { green(color, "☑") } else { dim(color, "☐") }
+        write_out_str("  ${pad_left("${i + 1}.", 3)} ${mark} ${sanitize_terminal_text(labels[i])}\n")?
+    }
+}
+
+/// Interactive disk explorer loop for `bowie analyze`: caches the current scan so typos
+/// don't rescan, requires explicit `q` to quit, and routes deletes to Trash with confirmation.
+pub fn run_interactive_analyze(
+    start_path: str,
+    home: str,
+    trash_dir: str,
+    ignore_list: [str],
+    top_n: u64,
+    opts: RenderOpts,
+    mut logger: OpLogger,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let binary: bool = opts.binary
+    let color: bool = opts.color
+    let current: str = bowie.safety.normalize_lexical_path(start_path)
+    let rep: AnalyzeReport = analyze_path(current, ignore_list, top_n, 10_000_000)
+    let needs_redraw: bool = true
+    loop {
+        if needs_redraw {
+            write_out_str("\n")?
+            write_out_str(render_analyze_report(rep, home, opts))?
+            needs_redraw = false
+        }
+        write_out_str("\n${dim(color, "[1-${rep.entries.len()} open dir · d <N> move to Trash · .. parent · r refresh · q quit]: ")}")?
+
+        let line: str = match read_stdin_line() {
+            .Some(s) => s,
+            .None => break,
+        }
+        let low: str = ascii_lower(line)
+        if low.is_empty() { continue }
+        if low == "q" || low == "quit" { break }
+        if low == "r" || low == "refresh" {
+            rep = analyze_path(current, ignore_list, top_n, 10_000_000)
+            needs_redraw = true
+            continue
+        }
+        if low == ".." || low == "up" {
+            current = path_dirname(current)
+            rep = analyze_path(current, ignore_list, top_n, 10_000_000)
+            needs_redraw = true
+            continue
+        }
+        if low.starts_with("d ") {
+            let num_s: str = low[2..].trim()
+            if (try std.num.parse_u64(num_s)).ok() is .Some(n) {
+                if n >= 1 && n <= rep.entries.len() {
+                    let target: AnalyzeEntry = rep.entries[n - 1].clone()
+                    let ok: bool = confirm_destructive(
+                        "Move '${sanitize_terminal_text(target.path)}' (${format_bytes(target.size, binary)}) to Trash?",
+                        color,
+                    )?
+                    if ok {
+                        let stamp: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+                        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(target.path)?) } catch {
+                            std.sys.IoError { .. } => .None,
+                        }
+                        let fid: Option<std.sys.FileId> = match st_opt {
+                            .Some(st) => std.sys.Stat.file_id(st),
+                            .None => .None,
+                        }
+                        let vres: Result<bowie.safety.ValidatedPath, str> = try {
+                            .Ok(bowie.safety.validate_path(target.path, ignore_list)?)
+                        } catch {
+                            r => .Err(r.format()),
+                        }
+                        match move vres {
+                            .Err(reason) => {
+                                logger.record("SKIPPED", target.path, 0, "", reason)
+                                write_out_str("${red(color, "Refused")}: ${sanitize_terminal_text(reason)}\n")?
+                            },
+                            .Ok(vp) => {
+                                let dres: Result<bowie.safety.DeleteOutcome, str> = try {
+                                    .Ok(bowie.safety.execute_delete(vp, .Trash, trash_dir, ignore_list, fid, target.size, stamp)?)
+                                } catch {
+                                    std.sys.IoError { kind, .. } => .Err(kind.message()),
+                                    r => .Err(r.format()),
+                                }
+                                match dres {
+                                    .Ok(o) => {
+                                        logger.record(o.action, o.path, target.size, o.dest, "analyze")
+                                        write_out_str("${green(color, "✓ Trashed")} -> ${sanitize_terminal_text(o.dest)}\n")?
+                                        rep = analyze_path(current, ignore_list, top_n, 10_000_000)
+                                        needs_redraw = true
+                                    },
+                                    .Err(e) => {
+                                        logger.record("FAILED", target.path, 0, "", e)
+                                        write_out_str("${red(color, "Failed")}: ${sanitize_terminal_text(e)}\n")?
+                                    },
+                                }
+                            },
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        if (try std.num.parse_u64(low)).ok() is .Some(n) {
+            if n >= 1 && n <= rep.entries.len() {
+                let entry: AnalyzeEntry = rep.entries[n - 1].clone()
+                if entry.is_dir {
+                    current = entry.path
+                    rep = analyze_path(current, ignore_list, top_n, 10_000_000)
+                    needs_redraw = true
+                } else {
+                    write_out_str("${dim(color, "  '${sanitize_terminal_text(entry.name)}' is a file (${format_bytes(entry.size, binary)}). Use 'd ${n}' to move it to Trash.")}\n")?
+                }
+            }
+        }
+    }
+}
+
+/// Renders the operation history report (sanitizing every decoded field).
+pub fn render_history_report(rep: HistoryReport, opts: RenderOpts) -> str {
+    let binary: bool = opts.binary
+    let color: bool = opts.color
+    let out: str = ""
+    out.push(bold(color, "Bowie Operation History\n"))
+    out.push(dim(color, "Log: ${sanitize_terminal_text(rep.log_path)}\n\n"))
+    if rep.sessions.is_empty() {
+        out.push(dim(color, "  No recorded operations yet.\n"))
+        return out
+    }
+    for s in rep.sessions {
+        let cmd_s: str = pad_right(sanitize_terminal_text(s.command), 18)
+        let sz_s: str = pad_left(format_bytes(s.total_bytes, binary), 10)
+        out.push("  ${dim(color, sanitize_terminal_text(s.started_at))}  ${cyan(color, cmd_s)}  ${bold(color, sz_s)}  ")
+        out.push("removed:${s.removed} trashed:${s.trashed} dry:${s.dry_run} skipped:${s.skipped} failed:${s.failed}\n")
+    }
+    if rep.skipped_corrupt_lines > 0 {
+        out.push("\n${yellow(color, "  Note: skipped ${rep.skipped_corrupt_lines} malformed log line(s)")}\n")
+    }
+    out
+}

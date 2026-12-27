@@ -1,0 +1,638 @@
+/// Deep cleanup engine uniting CleanMyMac CLI (`junk`, `dev`, `ai`, `trash`) and
+/// Mole (`user`, `browsers`, `app caches`, `dev tools`, `AI tools`, `trash`).
+///
+/// Safety & accuracy guarantees:
+/// - Disjoint targets: explicitly owned sub-caches (Homebrew, browsers, DiagnosticReports,
+///   ModuleCache) are excluded from parent container sweeps so totals are NEVER double-counted
+///   and deselecting a child protects it!
+/// - Symlinked cleanup containers are refused at BOTH scan and execution (`validate_container`).
+/// - Irrecoverable developer data (Maven `~/.m2/repository`, JetBrains Local History,
+///   Poetry `virtualenvs`) is NEVER automatically deleted.
+/// - Heavy or opt-in targets (`iOS DeviceSupport`, `Gradle`, `HuggingFace`, `Trash`) start
+///   unchecked (`selected: false`) so `clean --force` never surprises users.
+namespace bowie
+
+@derive(std.Eq, std.Show, Copy)
+pub enum CleanCategory {
+    All,
+    Junk,
+    Dev,
+    Ai,
+    Browsers,
+    Trash,
+}
+
+pub fn CleanCategory.label(c: CleanCategory) -> str {
+    match c {
+        .All => "all",
+        .Junk => "System Junk",
+        .Dev => "Dev Tools",
+        .Ai => "AI Junk",
+        .Browsers => "Browsers",
+        .Trash => "Trash",
+    }
+}
+
+pub fn parse_clean_category(text: str) -> Option<CleanCategory> {
+    let low: str = ascii_lower(text.trim())
+    if low == "" || low == "all" { .Some(.All) }
+    else if low == "junk" || low == "system" { .Some(.Junk) }
+    else if low == "dev" || low == "dev-tools" || low == "devtools" { .Some(.Dev) }
+    else if low == "ai" || low == "ai-junk" { .Some(.Ai) }
+    else if low == "browsers" || low == "browser" { .Some(.Browsers) }
+    else if low == "trash" { .Some(.Trash) }
+    else { .None }
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CleanCandidate {
+    pub category: str,
+    pub label: str,
+    pub path: str,
+    pub size: u64,
+    pub items: u64,
+    pub selected: bool = true,
+    pub delete_contents_only: bool = false,
+    pub dev: u64 = 0,
+    pub inode: u64 = 0,
+    pub inode_hi: u64 = 0,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CleanPlan {
+    pub category_filter: str,
+    pub candidates: Vec<CleanCandidate>,
+    pub skipped_whitelisted: Vec<str>,
+    pub total_size: u64,
+    pub total_items: u64,
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CleanExecItem {
+    pub category: str,
+    pub label: str,
+    pub path: str,
+    pub action: str,
+    pub bytes_freed: u64,
+    pub reason: str = "",
+}
+
+@derive(std.Json, std.Eq, std.Show)
+pub struct CleanReport {
+    pub dry_run: bool,
+    pub removed_count: u64,
+    pub skipped_count: u64,
+    pub failed_count: u64,
+    pub total_bytes_freed: u64,
+    pub results: Vec<CleanExecItem>,
+}
+
+priv struct CleanTargetSpec {
+    category: CleanCategory,
+    label: str,
+    rel_path: str,
+    contents_only: bool,
+    default_selected: bool,
+    macos_only: bool,
+    linux_only: bool,
+}
+
+/// Canonical table of developer, system, AI, browser, and trash cleanup locations.
+/// Maven (`~/.m2/repository`) and JetBrains (`Library/Caches/JetBrains` with Local History)
+/// are intentionally excluded to prevent irrecoverable data loss.
+priv fn clean_target_specs() -> Vec<CleanTargetSpec> {
+    [
+        // System Junk (macOS)
+        CleanTargetSpec { category: .Junk, label: "User Caches (other)", rel_path: "Library/Caches", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Junk, label: "User Logs (other)", rel_path: "Library/Logs", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Junk, label: "Diagnostic Reports", rel_path: "Library/Logs/DiagnosticReports", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Junk, label: "Xcode DerivedData", rel_path: "Library/Developer/Xcode/DerivedData", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Junk, label: "Xcode Module Cache", rel_path: "Library/Developer/Xcode/DerivedData/ModuleCache.noindex", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Junk, label: "Xcode iOS DeviceSupport", rel_path: "Library/Developer/Xcode/iOS DeviceSupport", contents_only: true, default_selected: false, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Junk, label: "Xcode Documentation Cache", rel_path: "Library/Developer/Xcode/DocumentationCache", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Junk, label: "CoreSimulator Caches", rel_path: "Library/Developer/CoreSimulator/Caches", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        // System Junk (Linux)
+        CleanTargetSpec { category: .Junk, label: "Thumbnail Cache", rel_path: ".cache/thumbnails", contents_only: true, default_selected: true, macos_only: false, linux_only: true },
+        CleanTargetSpec { category: .Junk, label: "Fontconfig Cache", rel_path: ".cache/fontconfig", contents_only: true, default_selected: true, macos_only: false, linux_only: true },
+        CleanTargetSpec { category: .Junk, label: "Mesa Shader Cache", rel_path: ".cache/mesa_shader_cache", contents_only: true, default_selected: true, macos_only: false, linux_only: true },
+        // Dev Tools (cross-platform)
+        CleanTargetSpec { category: .Dev, label: "Homebrew Cache", rel_path: "Library/Caches/Homebrew", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "Homebrew Cache (Linux)", rel_path: ".cache/Homebrew", contents_only: true, default_selected: true, macos_only: false, linux_only: true },
+        CleanTargetSpec { category: .Dev, label: "npm Cache", rel_path: ".npm/_cacache", contents_only: false, default_selected: true, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "Yarn Cache (macOS)", rel_path: "Library/Caches/Yarn", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "Yarn Cache", rel_path: ".cache/yarn", contents_only: true, default_selected: true, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "pnpm Store Cache", rel_path: ".cache/pnpm", contents_only: true, default_selected: true, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "pnpm Cache (macOS)", rel_path: "Library/Caches/pnpm", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "Corepack Cache", rel_path: ".cache/node/corepack", contents_only: true, default_selected: true, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "pip Cache", rel_path: ".cache/pip", contents_only: true, default_selected: true, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "pip Cache (macOS)", rel_path: "Library/Caches/pip", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        // Narrow Poetry to `cache` & `artifacts` only — never touch `~/.cache/pypoetry/virtualenvs`!
+        CleanTargetSpec { category: .Dev, label: "Poetry Cache", rel_path: ".cache/pypoetry/cache", contents_only: true, default_selected: true, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "Poetry Artifacts", rel_path: ".cache/pypoetry/artifacts", contents_only: true, default_selected: true, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "uv Cache", rel_path: ".cache/uv", contents_only: true, default_selected: true, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "Cargo Registry Cache", rel_path: ".cargo/registry/cache", contents_only: true, default_selected: true, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "Cargo Git Checkouts", rel_path: ".cargo/git/checkouts", contents_only: true, default_selected: true, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "Go Build Cache", rel_path: ".cache/go-build", contents_only: true, default_selected: true, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "Go Build Cache (macOS)", rel_path: "Library/Caches/go-build", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "CocoaPods Cache", rel_path: "Library/Caches/CocoaPods", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "Gradle Caches", rel_path: ".gradle/caches", contents_only: true, default_selected: false, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "Bun Install Cache", rel_path: ".bun/install/cache", contents_only: true, default_selected: true, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "Deno Cache", rel_path: ".cache/deno", contents_only: true, default_selected: true, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "mise Cache", rel_path: ".cache/mise", contents_only: true, default_selected: true, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "Blood Compiler Cache", rel_path: ".cache/blood", contents_only: true, default_selected: true, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "VS Code CachedData", rel_path: "Library/Application Support/Code/CachedData", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Dev, label: "VS Code Cache (Linux)", rel_path: ".config/Code/CachedData", contents_only: true, default_selected: true, macos_only: false, linux_only: true },
+        // AI Tool Junk
+        CleanTargetSpec { category: .Ai, label: "Claude Code Debug Logs", rel_path: ".claude/debug", contents_only: true, default_selected: true, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Ai, label: "Claude Code Cache", rel_path: ".cache/claude", contents_only: true, default_selected: true, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Ai, label: "Codex Temp Cache", rel_path: ".codex/tmp", contents_only: true, default_selected: true, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Ai, label: "Cursor CachedData (macOS)", rel_path: "Library/Application Support/Cursor/CachedData", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Ai, label: "Cursor CachedData (Linux)", rel_path: ".config/Cursor/CachedData", contents_only: true, default_selected: true, macos_only: false, linux_only: true },
+        CleanTargetSpec { category: .Ai, label: "Windsurf CachedData (macOS)", rel_path: "Library/Application Support/Windsurf/CachedData", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Ai, label: "Windsurf CachedData (Linux)", rel_path: ".config/Windsurf/CachedData", contents_only: true, default_selected: true, macos_only: false, linux_only: true },
+        CleanTargetSpec { category: .Ai, label: "HuggingFace Hub Cache", rel_path: ".cache/huggingface/hub", contents_only: true, default_selected: false, macos_only: false, linux_only: false },
+        CleanTargetSpec { category: .Ai, label: "Aider Cache", rel_path: ".aider.tags.cache.v4", contents_only: false, default_selected: true, macos_only: false, linux_only: false },
+        // Browsers
+        CleanTargetSpec { category: .Browsers, label: "Safari Cache", rel_path: "Library/Caches/com.apple.Safari", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Browsers, label: "Chrome Cache (macOS)", rel_path: "Library/Caches/Google/Chrome", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Browsers, label: "Chrome Cache (Linux)", rel_path: ".cache/google-chrome", contents_only: true, default_selected: true, macos_only: false, linux_only: true },
+        CleanTargetSpec { category: .Browsers, label: "Chromium Cache", rel_path: ".cache/chromium", contents_only: true, default_selected: true, macos_only: false, linux_only: true },
+        CleanTargetSpec { category: .Browsers, label: "Firefox Cache (macOS)", rel_path: "Library/Caches/Firefox", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Browsers, label: "Firefox Cache (Linux)", rel_path: ".cache/mozilla/firefox", contents_only: true, default_selected: true, macos_only: false, linux_only: true },
+        CleanTargetSpec { category: .Browsers, label: "Brave Cache (macOS)", rel_path: "Library/Caches/BraveSoftware", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Browsers, label: "Arc Cache", rel_path: "Library/Caches/company.thebrowser.Browser", contents_only: true, default_selected: true, macos_only: true, linux_only: false },
+        // Trash — opt-in when running `clean all`, preselected when explicitly running `clean trash`
+        CleanTargetSpec { category: .Trash, label: "Trash (macOS)", rel_path: ".Trash", contents_only: true, default_selected: false, macos_only: true, linux_only: false },
+        CleanTargetSpec { category: .Trash, label: "Trash (Linux)", rel_path: ".local/share/Trash/files", contents_only: true, default_selected: false, macos_only: false, linux_only: true },
+    ]
+}
+
+priv fn category_matches(filter: CleanCategory, item_cat: CleanCategory) -> bool {
+    match filter {
+        .All => true,
+        _ => filter == item_cat,
+    }
+}
+
+/// Computes all descendant spec paths beneath `parent_path` so parent container sweeps
+/// (e.g. `Library/Caches`, `Library/Logs`, `DerivedData`) stay strictly disjoint from
+/// dedicated child targets (no double counting, and deselecting a child protects it!).
+priv fn descendant_spec_paths(parent_path: str, all_paths: [str]) -> Vec<str> {
+    let p_norm: str = ascii_lower(bowie.safety.normalize_lexical_path(parent_path))
+    let prefix: str = "${p_norm}/"
+    let out: Vec<str> = []
+    for i in 0..all_paths.len() {
+        let other: str = bowie.safety.normalize_lexical_path(all_paths[i])
+        let o_low: str = ascii_lower(other)
+        if o_low.starts_with(prefix) {
+            out.push(other)
+        }
+    }
+    out
+}
+
+/// Scans all enabled cleanup targets under `home` without modifying any files.
+/// Refuses symlinked containers at scan time and excludes explicitly owned child targets
+/// from parent containers.
+pub fn scan_clean(
+    home: str,
+    filter: CleanCategory,
+    ignore_list: [str],
+    include_all_os: bool,
+) -> CleanPlan needs { std.sys.Fs } {
+    let specs: Vec<CleanTargetSpec> = clean_target_specs()
+    let is_mac: bool = std.os.target() is .MacOs
+
+    let eff_ignore: Vec<str> = bowie.safety.expand_canonical_whitelist(ignore_list)
+    // Collect every applicable target path (both lexical and canonicalized for macOS /tmp -> /private/tmp)
+    // so parent containers exclude child specs cleanly!
+    let all_target_paths: Vec<str> = []
+    for spec in specs {
+        if !include_all_os {
+            if spec.macos_only && !is_mac { continue }
+            if spec.linux_only && is_mac { continue }
+        }
+        let tp: str = bowie.safety.normalize_lexical_path(std.path.join(home, spec.rel_path))
+        let tp_canon: str = bowie.safety.canonicalize_existing_prefix(tp)
+        let tp_diff: bool = tp_canon != tp
+        all_target_paths.push(tp)
+        if tp_diff { all_target_paths.push(tp_canon) }
+    }
+    // Always protect JetBrains, CloudKit, Google parent dir, and Poetry virtualenvs from parent sweeps.
+    let static_ex: [str; 4] = [
+        "Library/Caches/JetBrains",
+        "Library/Caches/CloudKit",
+        "Library/Caches/Google",
+        ".cache/pypoetry/virtualenvs",
+    ]
+    for i in 0..static_ex.len() {
+        let sp: str = bowie.safety.normalize_lexical_path(std.path.join(home, static_ex[i]))
+        let sp_canon: str = bowie.safety.canonicalize_existing_prefix(sp)
+        let sp_diff: bool = sp_canon != sp
+        all_target_paths.push(sp)
+        if sp_diff { all_target_paths.push(sp_canon) }
+    }
+
+    let candidates: Vec<CleanCandidate> = []
+    let skipped_whitelisted: Vec<str> = []
+    let total_size: u64 = 0
+    let total_items: u64 = 0
+
+    for spec in specs {
+        if !category_matches(filter, spec.category) { continue }
+        if !include_all_os {
+            if spec.macos_only && !is_mac { continue }
+            if spec.linux_only && is_mac { continue }
+        }
+        let full_path: str = bowie.safety.normalize_lexical_path(std.path.join(home, spec.rel_path))
+        let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(full_path)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let Some(st) = st_opt else { continue }
+
+        // Never list or clean through a symlinked container!
+        if spec.contents_only && (st.kind is .Symlink) {
+            skipped_whitelisted.push(full_path)
+            continue
+        }
+        if is_ignored(full_path, eff_ignore.view_of()) {
+            skipped_whitelisted.push(full_path)
+            continue
+        }
+
+        let extra_ex: Vec<str> = if spec.contents_only {
+            descendant_spec_paths(full_path, all_target_paths.view_of())
+        } else {
+            []
+        }
+        let skip_bundles: bool = spec.rel_path == "Library/Caches"
+        let stats: TreeStats = measure_tree_filtered(full_path, eff_ignore.view_of(), extra_ex.view_of(), skip_bundles)
+        if stats.bytes == 0 && stats.files == 0 { continue }
+
+        let sel: bool = if (filter is .Trash) && (spec.category is .Trash) { true } else { spec.default_selected }
+        total_size = std.u64.saturating_add(total_size, stats.bytes)
+        total_items = std.u64.saturating_add(total_items, stats.files)
+        candidates.push(CleanCandidate {
+            category: spec.category.label(),
+            label: spec.label.clone(),
+            path: full_path,
+            size: stats.bytes,
+            items: stats.files,
+            selected: sel,
+            delete_contents_only: spec.contents_only,
+            dev: st.dev,
+            inode: st.inode,
+            inode_hi: st.inode_hi,
+        })
+    }
+
+    candidates.sort_by { a, b => b.size.cmp(a.size) }
+
+    CleanPlan {
+        category_filter: filter.label(),
+        candidates,
+        skipped_whitelisted,
+        total_size,
+        total_items,
+    }
+}
+
+/// Removes only safe children of a validated container directory, skipping protected bundles,
+/// descendant dedicated specs, and ignored paths, and reporting ALL failures accurately.
+priv fn clean_directory_contents(
+    container: bowie.safety.ValidatedContainer,
+    ignore_list: [str],
+    extra_excludes: [str],
+    mode: bowie.safety.DeleteMode,
+    trash_dir: str,
+    stamp_secs: u64,
+    mut logger: OpLogger,
+) -> (u64, u64, u64, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let dir_path: str = container.resolved()
+    let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir_path)? } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound {
+            return (0, 0, 1, 0)
+        } else {
+            return (0, 0, 0, 1)
+        },
+    }
+    let freed: u64 = 0
+    let removed: u64 = 0
+    let skipped: u64 = 0
+    let failed: u64 = 0
+    for e in entries {
+        let child: str = std.path.join(dir_path, e.name)
+        if !extra_excludes.is_empty() && is_ignored(child, extra_excludes) {
+            skipped += 1
+            continue
+        }
+        if bowie.safety.is_data_protected_bundle(e.name) {
+            skipped += 1
+            if !(mode is .DryRun) {
+                logger.record("SKIPPED", child, 0, "", "protected_app_data: protected app bundle")
+            }
+            continue
+        }
+        let cst_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(child)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let child_fid: Option<std.sys.FileId> = match cst_opt {
+            .Some(st) => std.sys.Stat.file_id(st),
+            .None => .None,
+        }
+        let child_stats: TreeStats = measure_tree(child, ignore_list, 0)
+        let validated: bowie.safety.ValidatedPath = try {
+            bowie.safety.validate_path(child, ignore_list)?
+        } catch {
+            r => {
+                skipped += 1
+                if !(mode is .DryRun) {
+                    logger.record("SKIPPED", child, 0, "", r.format())
+                }
+                continue
+            },
+        }
+        let outcome_res: Result<bowie.safety.DeleteOutcome, str> = try {
+            .Ok(bowie.safety.execute_delete(validated, mode, trash_dir, ignore_list, child_fid, child_stats.bytes, stamp_secs)?)
+        } catch {
+            std.sys.IoError { kind, .. } => if kind is .NotFound {
+                skipped += 1
+                continue
+            } else {
+                .Err(kind.message())
+            },
+            r => .Err(r.format()),
+        }
+        match outcome_res {
+            .Ok(o) => {
+                if !(mode is .DryRun) {
+                    logger.record(o.action, o.path, o.bytes_freed, o.dest, "clean")
+                }
+                freed = std.u64.saturating_add(freed, o.bytes_freed)
+                removed += 1
+            },
+            .Err(err_msg) => {
+                logger.record("FAILED", child, 0, "", err_msg)
+                failed += 1
+            },
+        }
+    }
+    (freed, removed, skipped, failed)
+}
+
+/// Executes a reviewed `CleanPlan`, deleting only selected items via `bowie.safety`.
+/// Parent containers always exclude child targets (both selected and deselected) so
+/// deselecting a child guarantees it is never touched.
+pub fn execute_clean(
+    plan: CleanPlan,
+    home: str,
+    ignore_list: [str],
+    dry_run: bool,
+    trash_dir: str,
+    mut logger: OpLogger,
+) -> CleanReport needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    let mode: bowie.safety.DeleteMode = if dry_run { .DryRun } else { .Permanent }
+    let stamp_secs: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+    let results: Vec<CleanExecItem> = []
+    let removed_count: u64 = 0
+    let skipped_count: u64 = 0
+    let failed_count: u64 = 0
+    let total_bytes_freed: u64 = 0
+
+    let eff_ignore: Vec<str> = bowie.safety.expand_canonical_whitelist(ignore_list)
+    // Collect all candidate paths (both lexical and canonicalized) so parent containers exclude
+    // every child candidate even when HOME contains a symlinked prefix like `/tmp` -> `/private/tmp`.
+    let all_plan_paths: Vec<str> = []
+    for c in plan.candidates {
+        let cp: str = c.path.clone()
+        let cp_canon: str = bowie.safety.canonicalize_existing_prefix(cp)
+        all_plan_paths.push(cp)
+        if cp_canon != c.path { all_plan_paths.push(cp_canon) }
+    }
+    let static_ex: [str; 3] = [
+        "Library/Caches/JetBrains",
+        "Library/Caches/CloudKit",
+        "Library/Caches/Google",
+    ]
+    for i in 0..static_ex.len() {
+        let sp: str = bowie.safety.normalize_lexical_path(std.path.join(home, static_ex[i]))
+        let sp_canon: str = bowie.safety.canonicalize_existing_prefix(sp)
+        let sp_diff: bool = sp_canon != sp
+        all_plan_paths.push(sp)
+        if sp_diff { all_plan_paths.push(sp_canon) }
+    }
+
+    for item in plan.candidates {
+        if !item.selected {
+            skipped_count += 1
+            results.push(CleanExecItem {
+                category: item.category.clone(),
+                label: item.label.clone(),
+                path: item.path.clone(),
+                action: "SKIPPED",
+                bytes_freed: 0,
+                reason: "deselected",
+            })
+            continue
+        }
+
+        if item.delete_contents_only {
+            let container: bowie.safety.ValidatedContainer = try {
+                bowie.safety.validate_container(item.path, home, eff_ignore.view_of())?
+            } catch {
+                r => {
+                    let msg: str = r.format()
+                    skipped_count += 1
+                    logger.record("SKIPPED", item.path, 0, "", msg)
+                    results.push(CleanExecItem {
+                        category: item.category.clone(),
+                        label: item.label.clone(),
+                        path: item.path.clone(),
+                        action: "SKIPPED",
+                        bytes_freed: 0,
+                        reason: msg,
+                    })
+                    continue
+                },
+            }
+            let extra_ex: Vec<str> = descendant_spec_paths(item.path, all_plan_paths.view_of())
+            let extra_ex_res: Vec<str> = descendant_spec_paths(container.resolved(), all_plan_paths.view_of())
+            for k in 0..extra_ex_res.len() {
+                extra_ex.push(extra_ex_res[k].clone())
+            }
+            let (freed, rem, _skip_n, fail_n) = clean_directory_contents(
+                container,
+                eff_ignore.view_of(),
+                extra_ex.view_of(),
+                mode,
+                trash_dir,
+                stamp_secs,
+                mut logger,
+            )
+            total_bytes_freed = std.u64.saturating_add(total_bytes_freed, freed)
+            failed_count = std.u64.saturating_add(failed_count, fail_n)
+            if dry_run && rem > 0 {
+                logger.record("DRY_RUN", item.path, freed, "", "clean:${item.label}")
+            }
+            if rem > 0 {
+                removed_count = std.u64.saturating_add(removed_count, rem)
+                let note: str = if fail_n > 0 { "${fail_n} child(ren) failed" } else { "" }
+                results.push(CleanExecItem {
+                    category: item.category.clone(),
+                    label: item.label.clone(),
+                    path: item.path.clone(),
+                    action: if dry_run { "DRY_RUN" } else { "REMOVED" },
+                    bytes_freed: freed,
+                    reason: note,
+                })
+            } else if fail_n > 0 {
+                results.push(CleanExecItem {
+                    category: item.category.clone(),
+                    label: item.label.clone(),
+                    path: item.path.clone(),
+                    action: "FAILED",
+                    bytes_freed: 0,
+                    reason: "permission denied or I/O error on ${fail_n} item(s)",
+                })
+            } else {
+                skipped_count += 1
+                results.push(CleanExecItem {
+                    category: item.category.clone(),
+                    label: item.label.clone(),
+                    path: item.path.clone(),
+                    action: "SKIPPED",
+                    bytes_freed: 0,
+                    reason: "no removable entries",
+                })
+            }
+        } else {
+            let validated: bowie.safety.ValidatedPath = try {
+                bowie.safety.validate_path(item.path, eff_ignore.view_of())?
+            } catch {
+                r => {
+                    let msg: str = r.format()
+                    skipped_count += 1
+                    logger.record("SKIPPED", item.path, 0, "", msg)
+                    results.push(CleanExecItem {
+                        category: item.category.clone(),
+                        label: item.label.clone(),
+                        path: item.path.clone(),
+                        action: "SKIPPED",
+                        bytes_freed: 0,
+                        reason: msg,
+                    })
+                    continue
+                },
+            }
+            let want_id: Option<std.sys.FileId> = if item.inode != 0 || item.inode_hi != 0 {
+                .Some(std.sys.FileId { dev: item.dev, low: item.inode, high: item.inode_hi })
+            } else {
+                .None
+            }
+            let outcome_res: Result<bowie.safety.DeleteOutcome, str> = try {
+                .Ok(bowie.safety.execute_delete(validated, mode, trash_dir, ignore_list, want_id, item.size, stamp_secs)?)
+            } catch {
+                std.sys.IoError { kind, .. } => if kind is .NotFound {
+                    skipped_count += 1
+                    results.push(CleanExecItem {
+                        category: item.category.clone(),
+                        label: item.label.clone(),
+                        path: item.path.clone(),
+                        action: "SKIPPED",
+                        bytes_freed: 0,
+                        reason: "already removed",
+                    })
+                    continue
+                } else {
+                    .Err(kind.message())
+                },
+                r => .Err(r.format()),
+            }
+            match outcome_res {
+                .Ok(o) => {
+                    logger.record(o.action, o.path, o.bytes_freed, o.dest, "clean")
+                    removed_count += 1
+                    total_bytes_freed = std.u64.saturating_add(total_bytes_freed, o.bytes_freed)
+                    results.push(CleanExecItem {
+                        category: item.category.clone(),
+                        label: item.label.clone(),
+                        path: item.path.clone(),
+                        action: o.action,
+                        bytes_freed: o.bytes_freed,
+                    })
+                },
+                .Err(err_msg) => {
+                    logger.record("FAILED", item.path, 0, "", err_msg)
+                    failed_count += 1
+                    results.push(CleanExecItem {
+                        category: item.category.clone(),
+                        label: item.label.clone(),
+                        path: item.path.clone(),
+                        action: "FAILED",
+                        bytes_freed: 0,
+                        reason: err_msg,
+                    })
+                },
+            }
+        }
+    }
+
+    CleanReport {
+        dry_run,
+        removed_count,
+        skipped_count,
+        failed_count,
+        total_bytes_freed,
+        results,
+    }
+}
+
+/// Renders a numbered clean plan for terminal review.
+pub fn render_clean_plan(plan: CleanPlan, home: str, opts: RenderOpts) -> str {
+    let binary: bool = opts.binary
+    let color: bool = opts.color
+    let out: str = ""
+    out.push(bold(color, "Clean Scan (${plan.category_filter})\n"))
+    out.push("Found ${bold(color, format_bytes(plan.total_size, binary))} across ${plan.candidates.len()} targets (${plan.total_items} files)\n\n")
+    if plan.candidates.is_empty() {
+        out.push(green(color, "  ✓ Nothing to clean — system is already tidy.\n"))
+        return out
+    }
+    for i in 0..plan.candidates.len() {
+        let c: CleanCandidate = plan.candidates[i].clone()
+        let num: str = pad_left("${i + 1}.", 3)
+        let mark: str = if c.selected { green(color, "☑") } else { dim(color, "☐") }
+        let sz: str = pad_left(format_bytes(c.size, binary), 10)
+        let cat: str = pad_right(c.category, 12)
+        let p: str = sanitize_terminal_text(shorten_home(c.path, home))
+        out.push("  ${dim(color, num)} ${mark} ${cyan(color, cat)} ${bold(color, sz)}  ${sanitize_terminal_text(c.label)}  ${dim(color, p)}\n")
+    }
+    if !plan.skipped_whitelisted.is_empty() {
+        out.push("\n${dim(color, "  Protected by ignore list / symlink guard: ${plan.skipped_whitelisted.len()} path(s)")}\n")
+    }
+    out
+}
+
+pub fn render_clean_report(rep: CleanReport, opts: RenderOpts) -> str {
+    let binary: bool = opts.binary
+    let color: bool = opts.color
+    let out: str = ""
+    let header: str = if rep.dry_run { "Clean Dry-Run Preview" } else { "Cleanup Complete" }
+    out.push(bold(color, "${header}\n"))
+    for r in rep.results {
+        let icon: str = if r.action == "REMOVED" { green(color, "✓") }
+            else if r.action == "DRY_RUN" { yellow(color, "◎") }
+            else if r.action == "SKIPPED" { dim(color, "○") }
+            else { red(color, "✗") }
+        let sz: str = pad_left(format_bytes(r.bytes_freed, binary), 10)
+        let extra: str = if r.reason.is_empty() { "" } else { " (${sanitize_terminal_text(r.reason)})" }
+        out.push("  ${icon} ${sz}  ${sanitize_terminal_text(r.label)}${dim(color, extra)}\n")
+    }
+    out.push("\n")
+    let verb: str = if rep.dry_run { "Would reclaim" } else { "Reclaimed" }
+    out.push("${verb}: ${bold(color, green(color, format_bytes(rep.total_bytes_freed, binary)))} · ${rep.removed_count} items")
+    if rep.skipped_count > 0 { out.push(" · ${rep.skipped_count} skipped") }
+    if rep.failed_count > 0 { out.push(" · ${red(color, "${rep.failed_count} failed")}") }
+    out.push("\n")
+    out
+}

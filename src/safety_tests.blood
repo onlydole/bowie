@@ -1,0 +1,371 @@
+/// Exhaustive safety test suite: all 98+ adversarial paths from Mole's fuzz corpus,
+/// whitelisted-descendant blocking, symlinked container refusal, symlink & ancestor-symlink
+/// escape detection in MemFs, anti-TOCTOU FileId checks, app/EDR protection lists, and
+/// property-based fuzzing via `std.Tape`.
+namespace bowie.safety_tests
+
+priv fn expect_lexical_refused(path: str, whitelist: [str]) {
+    let ok: bool = try {
+        let _ = bowie.safety.validate_path_lexical(path, whitelist)?
+        true
+    } catch {
+        bowie.safety.SafetyRefusal { .. } => false,
+    }
+    assert !ok
+}
+
+priv fn expect_lexical_allowed(path: str, whitelist: [str]) {
+    let ok: bool = try {
+        let _ = bowie.safety.validate_path_lexical(path, whitelist)?
+        true
+    } catch {
+        bowie.safety.SafetyRefusal { .. } => false,
+    }
+    assert ok
+}
+
+test "adversarial corpus: empty, relative, root, system, traversal, Data volume, and bare roots are all refused" {
+    let empty_wl: Vec<str> = []
+    let wl: [str] = empty_wl.view_of()
+    let dangerous: [str; 108] = [
+        // Empty / relative
+        "",
+        "relative/path",
+        "./foo",
+        "foo/bar",
+        "~/Documents",
+        "just-a-name",
+        "Library/Caches/com.apple.spotlight",
+        ".Trash",
+        ".cache/foo",
+        // Root and top-level system dirs + APFS uppercase
+        "/",
+        "/bin",
+        "/dev",
+        "/dev/null",
+        "/sbin",
+        "/usr",
+        "/usr/bin",
+        "/usr/sbin",
+        "/usr/lib",
+        "/System",
+        "/Library/Extensions",
+        "/Library/LaunchDaemons",
+        "/private",
+        "/etc",
+        "/private/etc",
+        "/var",
+        "/var/db",
+        "/var/log",
+        "/private/var",
+        "/private/var/db",
+        "/SYSTEM",
+        "/DEV",
+        "/PRIVATE/TMP",
+        "/PRIVATE/VAR/FOLDERS",
+        "/USERS",
+        "/proc",
+        "/sys",
+        "/boot",
+        "/run",
+        "/nix",
+        "/srv",
+        "/mnt/usb",
+        "/media/disk",
+        "/Volumes/Backup",
+        // Shallow system files
+        "/bin/bash",
+        "/bin/sh",
+        "/sbin/init",
+        "/usr/bin/ls",
+        "/usr/lib/dyld",
+        "/System/Library/CoreServices/Finder.app",
+        "/etc/passwd",
+        "/etc/sudoers",
+        "/private/etc/passwd",
+        "/var/db/dslocal",
+        "/var/db/dslocal/nodes/Default/users/root.plist",
+        "/usr/local/jamf/bin/jamf",
+        // Traversal variants
+        "/../etc/passwd",
+        "/Users/../etc/passwd",
+        "/Users/me/../../etc",
+        "/private/var/db/../../../etc/passwd",
+        "/var/../etc/passwd",
+        "/Users/me/Documents/../../../etc",
+        "/../../../../../etc",
+        // Control chars
+        "/Users/me/foo\tbar",
+        "/Users/me/foo\nbar",
+        // Protected system caches & frameworks
+        "/System/Library/Caches",
+        "/System/Library/Caches/com.apple.kext.caches",
+        "/Library/Apple",
+        "/Library/Apple/System",
+        "/System/Library",
+        "/System/Volumes/Data/System",
+        "/System/Library/PrivateFrameworks",
+        // Protected app/data namespaces & sensitive user dirs
+        "/Applications/Safari.app",
+        "/Applications/Finder.app",
+        "/System/Applications/Mail.app",
+        "/System/Applications/Settings.app",
+        "/System/Applications/Utilities/Keychain Access.app",
+        "/Library/Keychains",
+        "/Library/Keychains/login.keychain-db",
+        "/Users/me/Library",
+        "/Users/me/Library/Keychains/login.keychain-db",
+        "/Users/me/.ssh/id_ed25519",
+        "/Users/me/.gnupg/secring.gpg",
+        "/Users/me/Documents",
+        // /var/db sensitive subtrees
+        "/var/db/sudo",
+        "/var/db/SystemPolicy",
+        "/var/db/locationd",
+        "/var/db/uuidtext",
+        "/private/var/db/sudo",
+        "/private/var/db/SystemPolicy",
+        // Weird separators
+        "//etc/passwd",
+        "///System",
+        "/etc/./passwd",
+        "/etc/.",
+        "/etc/..",
+        "/System/.",
+        // /private aliases
+        "/private/etc/sudoers",
+        "/private/etc/master.passwd",
+        "/private/var/audit",
+        "/private/var/folders/..",
+        // APFS Data volume paths
+        "/System/Volumes/Data",
+        "/System/Volumes/Data/.Spotlight-V100",
+        "/System/Volumes/Data/.fseventsd",
+        "/System/Volumes/Data/Users",
+        "/System/Volumes/Data/Users/tw93",
+        "/System/Volumes/Data/Library/Keychains",
+        "/System/Volumes/Data/Applications/Safari.app",
+        "/System/Volumes/Data/private/etc/sudoers",
+        "/System/Volumes/Data/private/var/db",
+    ]
+    for i in 0..dangerous.len() {
+        expect_lexical_refused(dangerous[i], wl)
+    }
+
+    let bare_writable: [str; 15] = [
+        "/Users",
+        "/Users/Shared",
+        "/Users/Guest",
+        "/Users/me",
+        "/Applications",
+        "/Library",
+        "/Library/Application Support",
+        "/Volumes",
+        "/opt",
+        "/opt/homebrew",
+        "/usr/local",
+        "/usr/share",
+        "/usr/libexec",
+        "/var/root",
+        "/home/alice",
+    ]
+    for i in 0..bare_writable.len() {
+        expect_lexical_refused(bare_writable[i], wl)
+    }
+}
+
+test "legitimate cleanable paths and firefox double-dot filenames are allowed" {
+    let empty_wl: Vec<str> = []
+    let wl: [str] = empty_wl.view_of()
+    expect_lexical_allowed("/Users/alice/Library/Caches/com.example.tool", wl)
+    expect_lexical_allowed("/Users/alice/Projects/app/node_modules", wl)
+    expect_lexical_allowed("/home/alice/.cache/pip/http", wl)
+    expect_lexical_allowed("/private/tmp/bowie-test-123", wl)
+    expect_lexical_allowed("/private/var/folders/ab/cd/T/temp-file", wl)
+    expect_lexical_allowed("/System/Library/Caches/com.apple.coresymbolicationd/data/blob", wl)
+    // Legitimate double-dot inside a filename (not a `..` component).
+    expect_lexical_allowed("/Users/alice/Library/Caches/Firefox/name..files", wl)
+    // Children under /usr/local stay allowed while bare /usr/local is blocked.
+    expect_lexical_allowed("/usr/local/Homebrew/cache-item", wl)
+    // Firmlinked Data volume child of user cache resolves to user cache verdict.
+    expect_lexical_allowed("/System/Volumes/Data/Users/alice/Library/Caches/com.example.foo", wl)
+}
+
+test "council C1: deleting a parent refuses when a whitelisted child or glob sits underneath" {
+    let wl: Vec<str> = [
+        "/Users/alice/Library/Caches/Google/Chrome/Default",
+        "/Users/alice/Library/Caches/foo/*",
+        "/System/Volumes/Data/Users/alice/Projects/keep",
+    ]
+    // Parent of whitelisted child MUST be refused!
+    expect_lexical_refused("/Users/alice/Library/Caches/Google", wl.view_of())
+    expect_lexical_refused("/Users/alice/Library/Caches/Google/Chrome", wl.view_of())
+    // Parent of glob whitelist entry MUST be refused!
+    expect_lexical_refused("/Users/alice/Library/Caches/foo", wl.view_of())
+    // Data-volume firmlink whitelist entry protects root-path equivalent too!
+    expect_lexical_refused("/Users/alice/Projects/keep", wl.view_of())
+    expect_lexical_refused("/Users/alice/Projects/keep/node_modules", wl.view_of())
+    expect_lexical_refused("/Users/alice/Projects", wl.view_of())
+    // Unrelated sibling stays allowed.
+    expect_lexical_allowed("/Users/alice/Library/Caches/com.other.app", wl.view_of())
+}
+
+test "EDR sensors, PowerLog Current*, Poetry virtualenvs, JetBrains Local History, Git locks, and Prometheus data are refused" {
+    let wl: Vec<str> = []
+    expect_lexical_refused("/private/var/folders/ab/cd/C/com.crowdstrike.falcon.Agent/cache", wl.view_of())
+    expect_lexical_refused("/private/var/folders/ab/cd/C/com.sentinelone.agent/data", wl.view_of())
+    expect_lexical_refused("/private/var/folders/ab/cd/C/com.avast.hub/tmp", wl.view_of())
+    expect_lexical_refused("/var/db/PerfPowerTelemetry/Powerlog/CurrentPowerlog.PLSQL", wl.view_of())
+    expect_lexical_refused("/Users/alice/Library/Logs/PerfPowerTelemetry", wl.view_of())
+    expect_lexical_refused("/Users/alice/Library/Logs/PerfPowerTelemetry/CurrentPowerlog.PLSQL-wal", wl.view_of())
+    expect_lexical_allowed("/Users/alice/Library/Logs/PerfPowerTelemetry/ArchivedPowerlog.PLSQL", wl.view_of())
+    expect_lexical_refused("/Users/alice/.gitconfig.lock", wl.view_of())
+    expect_lexical_refused("/Users/alice/monitoring/prometheus/data/chunks", wl.view_of())
+    expect_lexical_refused("/Users/alice/.zsh_history.bak", wl.view_of())
+    expect_lexical_refused("/Users/alice/.cache/pypoetry/virtualenvs", wl.view_of())
+    expect_lexical_refused("/Users/alice/Library/Caches/JetBrains/IntelliJ/local-history", wl.view_of())
+}
+
+test "app protection and strict bundle ID validation fail closed on empty, dot, or malformed IDs" {
+    // Empty and dot bundle IDs fail closed!
+    assert bowie.safety.is_protected_from_uninstall("")
+    assert !bowie.safety.is_valid_bundle_id("")
+    assert !bowie.safety.is_valid_bundle_id(".")
+    assert !bowie.safety.is_valid_bundle_id("..")
+    assert !bowie.safety.is_valid_bundle_id("com.bad/escape")
+    assert bowie.safety.is_valid_bundle_id("com.example.demo-app")
+
+    // Case-insensitive Apple protection with explicit allowlist.
+    assert bowie.safety.is_protected_from_uninstall("com.apple.finder")
+    assert bowie.safety.is_protected_from_uninstall("COM.APPLE.SAFARI")
+    assert bowie.safety.is_protected_from_uninstall("com.apple.SomeFutureSystemApp")
+    assert !bowie.safety.is_protected_from_uninstall("com.apple.dt.Xcode")
+    assert !bowie.safety.is_protected_from_uninstall("com.apple.FinalCut")
+    assert !bowie.safety.is_protected_from_uninstall("com.apple.iWork.Pages")
+    assert !bowie.safety.is_protected_from_uninstall("com.spotify.client")
+
+    assert bowie.safety.official_uninstaller_vendor("com.crowdstrike.falcon.Agent", "Falcon") == .Some("CrowdStrike")
+    assert bowie.safety.official_uninstaller_vendor("com.jamf.connect", "Jamf Connect") == .Some("Jamf")
+    assert bowie.safety.official_uninstaller_vendor("com.teamviewer.TeamViewer", "TeamViewer") == .Some("TeamViewer")
+    assert bowie.safety.official_uninstaller_vendor("com.spotify.client", "Spotify") is .None
+}
+
+test "MemFs Layer 6 catches leaf symlink escapes, ancestor symlink redirections, and symlinked containers" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/Users/alice/Library/Caches")?
+        std.sys.Fs.make_dir_all("/Users/alice/Documents/secret")?
+        std.sys.Fs.make_dir_all("/etc")?
+        std.sys.write_text("/etc/passwd", "root:x:0:0")?
+        std.sys.write_text("/Users/alice/Documents/secret/file.txt", "keep")?
+
+        // Leaf symlink pointing to /etc/passwd must be rejected.
+        std.sys.Fs.symlink("/etc/passwd", "/Users/alice/Library/Caches/evil-link")?
+        let leaf_kind: Option<bowie.safety.RefusalKind> = try {
+            let _ = bowie.safety.validate_path("/Users/alice/Library/Caches/evil-link", [])?
+            .None
+        } catch {
+            bowie.safety.SafetyRefusal { kind, .. } => .Some(kind),
+        }
+        assert leaf_kind == .Some(.SymlinkEscape)
+
+        // Ancestor symlink redirecting into /etc must be rejected.
+        std.sys.Fs.symlink("/etc", "/Users/alice/Library/Caches/redirect")?
+        let anc_kind: Option<bowie.safety.RefusalKind> = try {
+            let _ = bowie.safety.validate_path("/Users/alice/Library/Caches/redirect/passwd", [])?
+            .None
+        } catch {
+            bowie.safety.SafetyRefusal { kind, .. } => .Some(kind),
+        }
+        assert anc_kind == .Some(.AncestorSymlinkEscape)
+
+        // Council C2: symlinked container pointing into ~/Documents MUST be refused!
+        std.sys.Fs.make_dir_all("/Users/alice/.cache")?
+        std.sys.Fs.symlink("/Users/alice/Documents/secret", "/Users/alice/.cache/pip")?
+        let cont_kind: Option<bowie.safety.RefusalKind> = try {
+            let _ = bowie.safety.validate_container("/Users/alice/.cache/pip", "/Users/alice", [])?
+            .None
+        } catch {
+            bowie.safety.SafetyRefusal { kind, .. } => .Some(kind),
+        }
+        assert cont_kind == .Some(.SymlinkEscape)
+    }
+}
+
+test "MemFs execute_delete enforces anti-TOCTOU FileId and collision-free Trash routing" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        std.sys.Fs.make_dir_all("/Users/alice/Downloads")?
+        std.sys.write_text("/Users/alice/Downloads/app.dmg", "installer-v1")?
+        let st1: std.sys.Stat = std.sys.Fs.stat("/Users/alice/Downloads/app.dmg")?
+        let fid1: Option<std.sys.FileId> = std.sys.Stat.file_id(st1)
+
+        // Swap the file with a newly created file (different inode).
+        std.sys.Fs.remove("/Users/alice/Downloads/app.dmg")?
+        std.sys.write_text("/Users/alice/Downloads/app.dmg", "different-file")?
+
+        let vp: bowie.safety.ValidatedPath = bowie.safety.validate_path("/Users/alice/Downloads/app.dmg", [])?
+        let swapped_refused: bool = try {
+            let _ = bowie.safety.execute_delete(vp, .Permanent, "/Users/alice/.Trash", [], fid1, 12, 1000)?
+            false
+        } catch {
+            bowie.safety.SafetyRefusal { kind, .. } => kind is .IdentityChanged,
+            std.sys.IoError { .. } => false,
+        }
+        assert swapped_refused
+        assert std.sys.Fs.exists("/Users/alice/Downloads/app.dmg")?
+
+        // Trash routing preserves both colliding filenames without overwriting.
+        std.sys.Fs.make_dir_all("/Users/alice/sub1")?
+        std.sys.Fs.make_dir_all("/Users/alice/sub2")?
+        std.sys.write_text("/Users/alice/sub1/notes.txt", "first")?
+        std.sys.write_text("/Users/alice/sub2/notes.txt", "second")?
+        let vp1: bowie.safety.ValidatedPath = bowie.safety.validate_path("/Users/alice/sub1/notes.txt", [])?
+        let vp2: bowie.safety.ValidatedPath = bowie.safety.validate_path("/Users/alice/sub2/notes.txt", [])?
+        let o1: bowie.safety.DeleteOutcome = bowie.safety.execute_delete(vp1, .Trash, "/Users/alice/.Trash", [], .None, 5, 500)?
+        let o2: bowie.safety.DeleteOutcome = bowie.safety.execute_delete(vp2, .Trash, "/Users/alice/.Trash", [], .None, 6, 500)?
+        assert o1.action == "TRASHED"
+        assert o2.action == "TRASHED"
+        assert o1.dest != o2.dest
+        assert std.sys.Fs.read_text(o1.dest)? == "first"
+        assert std.sys.Fs.read_text(o2.dest)? == "second"
+    }
+}
+
+test "property fuzz: any path accepted by validate_path_lexical satisfies all safety invariants" (seed: u64, mut random: std.Tape) {
+    let parts: [str; 18] = [
+        "", "/", "//", "System", "etc", "bin", "sbin", "dev", "usr", "var",
+        "private", "Users", "alice", "..", ".", "Library", ".ssh", "cache\tbad",
+    ]
+    let n_segs: u64 = 1 + random.pick(5)
+    let cand: str = if random.pick(4) == 0 { "" } else { "/" }
+    for _ in 0..n_segs {
+        let p: str = parts[random.pick(parts.len())]
+        cand.push(p)
+        if random.pick(2) == 0 { cand.push("/") }
+    }
+    let wl: Vec<str> = ["/Users/alice/keep"]
+    let res: Result<str, bowie.safety.SafetyRefusal> = try {
+        .Ok(bowie.safety.validate_path_lexical(cand, wl.view_of())?)
+    } catch {
+        r => .Err(r),
+    }
+    match res {
+        .Ok(norm) => {
+            assert !norm.is_empty() && norm.byte(0) == '/'
+            assert !bowie.safety.has_control_char(cand)
+            assert !bowie.safety.has_traversal_component(cand)
+            let low: str = bowie.ascii_lower(norm)
+            assert low != "/" && low != "/etc" && low != "/system" && low != "/bin"
+                && low != "/sbin" && low != "/dev" && low != "/usr" && low != "/var"
+                && low != "/private" && low != "/users/alice"
+            assert !low.starts_with("/etc/")
+            assert !low.starts_with("/bin/")
+            assert !low.starts_with("/sbin/")
+            assert !low.starts_with("/dev/")
+            assert !low.ends_with("/.ssh") && !low.contains("/.ssh/")
+            assert low != "/users/alice/keep" && !low.starts_with("/users/alice/keep/")
+        },
+        .Err(refusal) => {
+            assert !refusal.code().is_empty() && !refusal.reason.is_empty()
+        },
+    }
+}

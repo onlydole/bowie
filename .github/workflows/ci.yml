@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood
+        shell: bash
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check
+        run: blood check --all-errors
+
+      - name: Test
+        run: blood test --show-output
+
+      - name: Property Fuzz (200 seeds)
+        run: blood test -k "property fuzz" --seeds 200
+
+      - name: Lint
+        run: blood lint
+
+      - name: Build
+        run: |
+          blood build -o bowie
+          ./bowie --version
+          ./bowie status --json >/dev/null

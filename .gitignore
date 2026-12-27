@@ -1,0 +1,14 @@
+# Build artifacts
+/bowie
+/*.bin
+/*.o
+/target/
+/.blood/
+/build/
+
+# OS & editor files
+.DS_Store
+*.swp
+*~
+.vscode/
+.idea/
