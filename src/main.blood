@@ -1,12 +1,12 @@
-/// Entry point and `@derive(cli.Command)` CLI router for `bowie`.
+/// Entry point and `@derive(cli.Command)` CLI + interactive TUI router for `bowie`.
 ///
 /// Capability-minimal root: provides ONLY `SystemFs`, `SystemEnv`, `SystemStdio`,
-/// `Clock.Live`, and `SystemProcess` — ZERO network (`Net`/`Dns`) authority anywhere!
+/// `Tty.Live`, `Clock.Live`, and `SystemProcess` — ZERO network (`Net`/`Dns`) authority!
 namespace bowie
 
 pub const VERSION_TRIPLE: str = "1.0.0"
 pub const VERSION: str = "bowie ${VERSION_TRIPLE}"
-pub const ABOUT: str = "Fast, memory-safe system cleaner, artifact purger, disk analyzer, slim inspector, and live health monitor"
+pub const ABOUT: str = "Reclaim gigabytes of disk space, clear leftover app junk, and monitor Mac & Linux health safely"
 
 @derive(cli.Command, Copy)
 pub struct GlobalFlags {
@@ -18,18 +18,18 @@ pub struct GlobalFlags {
 
 @derive(cli.Command)
 pub enum BowieCmd {
-    @cli.Command(help: "Scan and clean system junk, dev tool caches, AI caches, browsers, and Trash")
+    @cli.Command(help: "Reclaim space from system, dev tool, AI, and browser caches")
     Clean {
         @cli.Command(positional: true, value_name: "CATEGORY", help: "Category: all, junk, dev, ai, browsers, trash")
         category: Option<str>,
         @cli.Command(help: "Preview what would be removed without deleting anything")
         dry_run: bool,
-        @cli.Command(short: "f", long: "force", alias: "yes", help: "Delete without interactive confirmation")
+        @cli.Command(short: "f", long: "force", alias: "yes", help: "Delete without interactive review")
         force: bool,
         @cli.Command(help: "Emit machine-readable JSON output")
         json: bool,
     },
-    @cli.Command(help: "Find and purge rebuildable project build artifacts (node_modules, target, .venv, etc.)")
+    @cli.Command(help: "Clear stale project build folders (node_modules, target, .venv, etc.)")
     Purge {
         @cli.Command(positional: true, value_name: "PATH", help: "Specific directory to scan (defaults to developer folders)")
         path: Option<str>,
@@ -37,12 +37,12 @@ pub enum BowieCmd {
         days: Option<u64>,
         @cli.Command(help: "Preview what would be purged without deleting anything")
         dry_run: bool,
-        @cli.Command(short: "f", long: "force", alias: "yes", help: "Purge preselected items without interactive confirmation")
+        @cli.Command(short: "f", long: "force", alias: "yes", help: "Purge preselected items without interactive review")
         force: bool,
         @cli.Command(help: "Emit machine-readable JSON output")
         json: bool,
     },
-    @cli.Command(help: "Analyze disk usage visually or interactively")
+    @cli.Command(help: "Explore what is using disk space and move large items to Trash")
     Analyze {
         @cli.Command(positional: true, value_name: "PATH", help: "Directory to analyze (default: home directory)")
         path: Option<str>,
@@ -53,7 +53,7 @@ pub enum BowieCmd {
         @cli.Command(help: "Print summary without entering interactive explorer")
         no_interactive: bool,
     },
-    @cli.Command(help: "Show live system health dashboard (auto-JSON when piped)")
+    @cli.Command(help: "Check live CPU, memory, disk, battery, and top process health (auto-JSON when piped)")
     Status {
         @cli.Command(help: "Emit machine-readable JSON snapshot")
         json: bool,
@@ -64,7 +64,7 @@ pub enum BowieCmd {
         @cli.Command(short: "c", long: "count", value_name: "N", help: "Maximum number of watch samples (0 = unlimited)")
         count: Option<u64>,
     },
-    @cli.Command(help: "Find and move leftover installer files to Trash (.dmg, .pkg, .iso, .deb, .rpm)")
+    @cli.Command(help: "Move leftover installer files (.dmg, .pkg, .iso, .deb, .rpm) to Trash")
     Installer {
         @cli.Command(positional: true, value_name: "PATH", help: "Optional directory to scan")
         path: Option<str>,
@@ -72,17 +72,17 @@ pub enum BowieCmd {
         permanent: bool,
         @cli.Command(help: "Preview installers without deleting")
         dry_run: bool,
-        @cli.Command(short: "f", long: "force", alias: "yes", help: "Remove without interactive confirmation")
+        @cli.Command(short: "f", long: "force", alias: "yes", help: "Remove without interactive review")
         force: bool,
         @cli.Command(help: "Emit machine-readable JSON output")
         json: bool,
     },
-    @cli.Command(help: "Inspect macOS universal binaries for reclaimable x86_64 slices (read-only)")
+    @cli.Command(help: "Measure wasted Intel x86_64 space inside macOS universal apps (read-only)")
     Slim {
         @cli.Command(help: "Emit machine-readable JSON output")
         json: bool,
     },
-    @cli.Command(help: "Run bounded system optimization tasks (all, dns, caches, purgeable)")
+    @cli.Command(help: "Flush stale DNS and thumbnail/font caches safely (all, dns, caches, purgeable)")
     Optimize {
         @cli.Command(positional: true, value_name: "TARGET", help: "Target: all, dns, caches, purgeable")
         target: Option<str>,
@@ -93,7 +93,7 @@ pub enum BowieCmd {
         @cli.Command(help: "Emit machine-readable JSON output")
         json: bool,
     },
-    @cli.Command(help: "Smart macOS app uninstaller with leftover cleanup and Trash routing")
+    @cli.Command(help: "Remove a macOS app and its leftover caches safely to Trash")
     Uninstall {
         @cli.Command(positional: true, value_name: "APP", help: "Application name or bundle ID to uninstall")
         app: Option<str>,
@@ -110,7 +110,7 @@ pub enum BowieCmd {
         @cli.Command(help: "Emit machine-readable JSON output")
         json: bool,
     },
-    @cli.Command(help: "Manage protected paths excluded from clean, purge, and analyze")
+    @cli.Command(help: "Protect specific paths so bowie never touches them")
     Ignore {
         @cli.Command(positional: true, value_name: "ACTION", help: "Action: list, add, remove")
         action: str,
@@ -119,14 +119,14 @@ pub enum BowieCmd {
         @cli.Command(help: "Emit machine-readable JSON output")
         json: bool,
     },
-    @cli.Command(help: "View recorded cleanup and maintenance history")
+    @cli.Command(help: "Review every file bowie cleaned or moved to Trash")
     History {
         @cli.Command(short: "n", long: "limit", value_name: "N", help: "Number of recent sessions to display (default: 20)")
         limit: Option<u64>,
         @cli.Command(help: "Emit machine-readable JSON output")
         json: bool,
     },
-    @cli.Command(help: "View or update bowie configuration")
+    @cli.Command(help: "Customize age thresholds, size units, and audit logging")
     Config {
         @cli.Command(long: "set-age-days", value_name: "N", help: "Set default purge preselection threshold in days")
         set_age_days: Option<u64>,
@@ -161,13 +161,19 @@ pub struct IgnoreResponse {
     pub entries: Vec<str> = [],
 }
 
+@derive(std.Eq, std.Show, Copy)
+pub enum UiContext {
+    Cli,
+    InAltScreen,
+}
+
 pub fn build_cli_spec() -> cli.Spec {
     let spec: cli.Spec = cli.root("bowie", ABOUT.clone())
     cli.Command.spec<BowieCli>(mut spec, cli.ROOT_CMD)
     let spec2: cli.Spec = cli.with_version(move spec, VERSION)
     cli.with_after_help(
         move spec2,
-        "Examples:\n  bowie clean --dry-run\n  bowie purge ~/Projects --days 7\n  bowie analyze ~/Projects\n  bowie status | jq '.health_score'\n  bowie slim --json\n  bowie completion zsh",
+        "Examples:\n  bowie                       Open interactive arrow-key TUI\n  bowie clean --dry-run       Preview reclaimable caches\n  bowie purge ~/Projects      Clear stale build artifacts\n  bowie analyze ~/Projects    Explore disk usage interactively\n  bowie status | jq '.health_score'\n  bowie slim                  Measure wasted Intel slices (read-only)\n  bowie completion zsh",
     )
 }
 
@@ -219,11 +225,53 @@ priv fn parse_bool_text(s: str) -> Option<bool> {
     else { .None }
 }
 
-/// Dispatches a parsed `BowieCli` command and returns its POSIX exit status.
-pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
-    let color: bool = use_color(app.global.no_color)
+/// Enters raw mode + alternate screen if not already inside one, runs `dispatch_cli_inner`,
+/// and guarantees terminal restoration on every return path via `defer`.
+priv fn run_with_alt_raw(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move stdin_fd) }
+    let saved_opt: Option<std.sys.TtyMode> = try { .Some(std.sys.Tty.raw_mode(stdin_fd)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let Some(saved) = saved_opt else {
+        return dispatch_cli_inner(app, .Cli)?
+    }
+    write_out_str("\x1b[?1049h\x1b[?25l")?
+    defer {
+        let _ = try write_out_str("\x1b[?25h\x1b[?1049l")
+        let _ = try std.sys.Tty.restore(stdin_fd, saved)
+    }
+    dispatch_cli_inner(app, .InAltScreen)?
+}
 
-    // Commands that require neither `$HOME` nor config/ignore files succeed even if config is corrupt.
+/// Decides whether a CLI invocation should automatically launch full-screen raw-mode TUI.
+priv fn wants_interactive_tui(app: BowieCli) -> bool needs { std.sys.Stdio } {
+    let is_tty: bool = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    if !is_tty { return false }
+    match app.cmd {
+        .Clean { dry_run, force, json, .. } => !dry_run && !force && !json,
+        .Purge { dry_run, force, json, .. } => !dry_run && !force && !json,
+        .Analyze { json, no_interactive, .. } => !json && !no_interactive,
+        .Installer { dry_run, force, json, .. } => !dry_run && !force && !json,
+        .Uninstall { app: a, list, dry_run, force, json, .. } => (a is .None) && !list && !dry_run && !force && !json,
+        _ => false,
+    }
+}
+
+/// Public entry point for dispatching a parsed `BowieCli` command.
+pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    if wants_interactive_tui(app) {
+        return run_with_alt_raw(app)?
+    }
+    dispatch_cli_inner(app, .Cli)?
+}
+
+/// Core command dispatcher supporting both scripted CLI mode (`.Cli`) and full-screen
+/// raw-mode interactive TUI mode (`.InAltScreen`).
+priv fn dispatch_cli_inner(app: BowieCli, ui: UiContext) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+    let color: bool = use_color(app.global.no_color)
+    let in_tui: bool = ui is .InAltScreen
+
     match app.cmd {
         .Cat => {
             write_out_str(render_cat(color))?
@@ -245,6 +293,10 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
         .Status { json, watch, interval, count } => {
             let piped: bool = !std.sys.Stdio.is_tty(1)
             let ropts: RenderOpts = RenderOpts { binary: app.global.binary, color }
+            if in_tui && !json && !watch {
+                run_interactive_status(ropts)?
+                return 0u8
+            }
             if watch {
                 let raw_step: u64 = interval ?? 2
                 let step_s: u64 = if raw_step == 0 { 1 } else if raw_step > 86400 { 86400 } else { raw_step }
@@ -302,7 +354,6 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
     let binary: bool = app.global.binary || cfg.default_binary_units
     let ropts: RenderOpts = RenderOpts { binary, color }
 
-    // Fail closed if ignore/whitelist file exists and cannot be read.
     let raw_ignore: Vec<str> = try { load_ignore_list(config_dir, home)? } catch {
         std.sys.IoError { kind, path } => {
             std.sys.Stdio.eprintln("bowie: refusing to run: cannot read ignore list '${sanitize_terminal_text(path)}': ${kind.message()}")
@@ -313,7 +364,6 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
             return 1u8
         },
     }
-    // Always protect our own active config_dir and log_dir (so `clean` never deletes its own audit log!).
     let ignore_list: Vec<str> = effective_ignore_list(raw_ignore.view_of(), config_dir, log_dir)
     let oplog_on: bool = is_oplog_enabled(cfg)
     let pid: u32 = std.sys.Process.pid()
@@ -322,13 +372,47 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
     match app.cmd {
         .Cat | .Completion { .. } | .Status { .. } => 0u8,
         .Slim { json } => {
-            if is_tty && !json { scan_progress_start("Scanning Mach-O universal binaries", color)? }
+            if in_tui && !json {
+                tui_draw_loading("bowie slim", "Inspecting Mach-O universal headers in /Applications...", color)?
+                let rep: SlimReport = scan_slim(home)
+                let rows: Vec<ResultRow> = []
+                for c in rep.candidates {
+                    rows.push(ResultRow {
+                        icon: cyan(color, "◎"),
+                        label: c.app_name.clone(),
+                        right: format_bytes(c.x86_64_bytes, binary),
+                        detail: "Intel x86_64 slice: ${format_bytes(c.x86_64_bytes, binary)} · arm64 slice: ${format_bytes(c.arm64_bytes, binary)} · ${c.app_path}",
+                    })
+                }
+                let head: str = if rep.candidates.is_empty() {
+                    "No universal (fat) apps found — 0 bytes wasted on Intel slices"
+                } else {
+                    "${format_bytes(rep.total_reclaimable_bytes, binary)} of Intel x86_64 slices across ${rep.candidates.len()} universal app(s)"
+                }
+                tui_result_screen(ResultScreen {
+                    title: "bowie slim · Mach-O universal inspection",
+                    badge_kind: "readonly",
+                    badge_text: "READ-ONLY · 0 FILES MODIFIED",
+                    headline: head,
+                    subtext: "Scanned /Applications and ~/Applications directly in pure Blood without altering any app.",
+                    footer_note: "Read-only inspection complete — nothing was deleted or modified; Apple code signatures stay intact.",
+                    rows,
+                }, color)?
+                return 0u8
+            }
+            if is_tty && !json { scan_progress_start("Inspecting Mach-O universal binaries", color)? }
             let rep: SlimReport = scan_slim(home)
             if is_tty && !json { scan_progress_clear()? }
             if json {
                 emit_json<SlimReport>(rep, true)?
             } else {
                 write_out_str(render_slim_report(rep, ropts))?
+                write_out_str(render_summary_card(SummaryCard {
+                    title: "slim inspection · read-only",
+                    headline: "${bold(color, format_bytes(rep.total_reclaimable_bytes, binary))} in Intel x86_64 slices across ${rep.candidates.len()} app(s)",
+                    detail: "0 files modified or deleted (read-only inspection)",
+                    hint: "Code-signed macOS apps are measured safely without breaking signatures.",
+                }, color))?
             }
             0u8
         },
@@ -338,9 +422,14 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
                 std.sys.Stdio.eprintln("bowie: unknown clean category '${sanitize_terminal_text(cat_str)}' (expected: all, junk, dev, ai, browsers, trash)")
                 return 2u8
             }
-            if is_tty && !json { scan_progress_start("Scanning ${cat.label()} targets", color)? }
+            if in_tui && !dry_run && !force && !json {
+                tui_draw_loading("bowie clean", "Scanning system, dev, AI & browser caches...", color)?
+            } else if is_tty && !json && !in_tui {
+                scan_progress_start("Scanning ${cat.label()} targets", color)?
+            }
             let plan: CleanPlan = scan_clean(home, cat, ignore_list.view_of(), false)
-            if is_tty && !json { scan_progress_clear()? }
+            if is_tty && !json && !in_tui { scan_progress_clear()? }
+
             if plan.candidates.is_empty() {
                 if json {
                     emit_json<CleanReport>(CleanReport {
@@ -351,6 +440,16 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
                         total_bytes_freed: 0,
                         results: [],
                     }, true)?
+                } else if in_tui {
+                    tui_result_screen(ResultScreen {
+                        title: "bowie clean",
+                        badge_kind: "done",
+                        badge_text: "ALREADY CLEAN",
+                        headline: "0 bytes of cleanable caches found",
+                        subtext: "All scanned system, dev, AI, and browser cache directories are empty.",
+                        footer_note: "0 files modified.",
+                        rows: [],
+                    }, color)?
                 } else {
                     write_out_str(render_clean_plan(plan, home, ropts))?
                 }
@@ -358,15 +457,26 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
             }
             let proceed: bool = if dry_run || force {
                 true
-            } else if is_tty && !json {
-                write_out_str(render_clean_plan(plan, home, ropts))?
-                let labels: Vec<str> = []
+            } else if in_tui && !json {
+                let items: Vec<ChecklistItem> = []
                 let sel: Vec<bool> = []
                 for c in plan.candidates {
-                    labels.push("${c.label} (${format_bytes(c.size, binary)})")
+                    items.push(ChecklistItem {
+                        label: c.label.clone(),
+                        detail: "${c.category} · ${shorten_home(c.path, home)} (${c.items} files)",
+                        size: c.size,
+                        tag: c.category.clone(),
+                    })
                     sel.push(c.selected)
                 }
-                let ok: bool = review_selection(labels.view_of(), mut sel, color)?
+                let ok: bool = tui_checklist(ChecklistSpec {
+                    title: "bowie clean · select caches to clear",
+                    subtitle: "Toggle targets with Space, then press Enter to review & confirm removal.",
+                    badge_text: "PREVIEW · NOTHING DELETED YET",
+                    confirm_title: "Confirm Cache Cleanup",
+                    destination_note: "Rebuildable caches will be cleared safely (protected apps & ignored paths are untouched).",
+                    allow_select_all: true,
+                }, items.view_of(), mut sel, ropts)?
                 for i in 0..plan.candidates.len() { plan.candidates[i].selected = sel[i] }
                 ok
             } else {
@@ -374,13 +484,45 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
                 return 2u8
             }
             if !proceed {
-                write_out_str(dim(color, "Cancelled. No files were removed.\n"))?
+                if !in_tui { write_out_str(dim(color, "Cancelled. No files were removed.\n"))? }
                 return 0u8
+            }
+            if in_tui && !dry_run {
+                tui_draw_loading("bowie clean", "Clearing selected rebuildable caches...", color)?
             }
             let logger: OpLogger = OpLogger.start(log_dir, "clean", OpLogMode { dry_run, enabled: oplog_on }, pid)
             let rep: CleanReport = execute_clean(plan, home, ignore_list.view_of(), dry_run, trash_dir, mut logger)
             if json {
                 emit_json<CleanReport>(rep, true)?
+            } else if in_tui {
+                let rows: Vec<ResultRow> = []
+                for r in rep.results {
+                    let ic: str = if r.action == "REMOVED" { green(color, "✓") }
+                        else if r.action == "FAILED" { red(color, "✗") }
+                        else { dim(color, "·") }
+                    let det: str = if r.reason.is_empty() {
+                        "${r.action} · ${shorten_home(r.path, home)}"
+                    } else {
+                        "${r.action} (${r.reason}) · ${shorten_home(r.path, home)}"
+                    }
+                    rows.push(ResultRow {
+                        icon: ic,
+                        label: r.label.clone(),
+                        right: if r.bytes_freed > 0 { format_bytes(r.bytes_freed, binary) } else { r.action.clone() },
+                        detail: det,
+                    })
+                }
+                let badge_k: str = if rep.failed_count > 0 { "warn" } else { "done" }
+                let badge_t: str = if rep.failed_count > 0 { "COMPLETE WITH ERRORS" } else { "✓ CLEAN COMPLETE" }
+                tui_result_screen(ResultScreen {
+                    title: "bowie clean · results",
+                    badge_kind: badge_k,
+                    badge_text: badge_t,
+                    headline: "Freed ${format_bytes(rep.total_bytes_freed, binary)} across ${rep.removed_count} target(s)",
+                    subtext: "Removed: ${rep.removed_count} · Skipped: ${rep.skipped_count} · Failed: ${rep.failed_count}",
+                    footer_note: "Recorded to 0600 audit history (open Audit History to inspect).",
+                    rows,
+                }, color)?
             } else {
                 write_out_str(render_clean_report(rep, ropts))?
                 let sz: str = format_bytes(rep.total_bytes_freed, binary)
@@ -412,9 +554,14 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
                 },
             }
             let min_days: u64 = days ?? cfg.purge_min_age_days
-            if is_tty && !json { scan_progress_start("Scanning project build artifacts", color)? }
+            if in_tui && !dry_run && !force && !json {
+                tui_draw_loading("bowie purge", "Scanning developer folders for stale build artifacts...", color)?
+            } else if is_tty && !json && !in_tui {
+                scan_progress_start("Scanning project build artifacts", color)?
+            }
             let plan: PurgePlan = scan_purge(roots.view_of(), home, ignore_list.view_of(), min_days, cfg.max_scan_depth)
-            if is_tty && !json { scan_progress_clear()? }
+            if is_tty && !json && !in_tui { scan_progress_clear()? }
+
             if plan.candidates.is_empty() {
                 if json {
                     emit_json<PurgeReport>(PurgeReport {
@@ -425,6 +572,16 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
                         total_bytes_freed: 0,
                         results: [],
                     }, true)?
+                } else if in_tui {
+                    tui_result_screen(ResultScreen {
+                        title: "bowie purge",
+                        badge_kind: "done",
+                        badge_text: "NO STALE ARTIFACTS",
+                        headline: "No purgeable build folders found",
+                        subtext: "Guarded items skipped for safety: ${plan.guarded.len()}",
+                        footer_note: "0 files modified.",
+                        rows: [],
+                    }, color)?
                 } else {
                     write_out_str(render_purge_plan(plan, home, ropts))?
                 }
@@ -432,15 +589,27 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
             }
             let proceed: bool = if dry_run || force {
                 true
-            } else if is_tty && !json {
-                write_out_str(render_purge_plan(plan, home, ropts))?
-                let labels: Vec<str> = []
+            } else if in_tui && !json {
+                let items: Vec<ChecklistItem> = []
                 let sel: Vec<bool> = []
                 for c in plan.candidates {
-                    labels.push("${c.project_name}/${c.artifact_name} (${format_bytes(c.size, binary)}, ${c.age_days}d)")
+                    let age_tag: str = "${c.age_days}d"
+                    items.push(ChecklistItem {
+                        label: "${c.project_name}/${c.artifact_name}",
+                        detail: "${shorten_home(c.path, home)} · ${c.files} files · last active ${c.age_days}d ago",
+                        size: c.size,
+                        tag: age_tag,
+                    })
                     sel.push(c.selected)
                 }
-                let ok: bool = review_selection(labels.view_of(), mut sel, color)?
+                let ok: bool = tui_checklist(ChecklistSpec {
+                    title: "bowie purge · stale build artifacts",
+                    subtitle: "Items older than ${min_days}d are preselected (${plan.guarded.len()} guarded items automatically protected).",
+                    badge_text: "PREVIEW · NOTHING DELETED YET",
+                    confirm_title: "Confirm Artifact Purge",
+                    destination_note: "Selected build folders will be removed (re-checked for git-tracked files & keypairs first).",
+                    allow_select_all: true,
+                }, items.view_of(), mut sel, ropts)?
                 for i in 0..plan.candidates.len() { plan.candidates[i].selected = sel[i] }
                 ok
             } else {
@@ -448,13 +617,38 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
                 return 2u8
             }
             if !proceed {
-                write_out_str(dim(color, "Cancelled. No artifacts were removed.\n"))?
+                if !in_tui { write_out_str(dim(color, "Cancelled. No artifacts were removed.\n"))? }
                 return 0u8
+            }
+            if in_tui && !dry_run {
+                tui_draw_loading("bowie purge", "Removing selected build artifacts...", color)?
             }
             let logger: OpLogger = OpLogger.start(log_dir, "purge", OpLogMode { dry_run, enabled: oplog_on }, pid)
             let rep: PurgeReport = execute_purge(plan, home, ignore_list.view_of(), dry_run, trash_dir, mut logger)
             if json {
                 emit_json<PurgeReport>(rep, true)?
+            } else if in_tui {
+                let rows: Vec<ResultRow> = []
+                for r in rep.results {
+                    let ic: str = if r.action == "REMOVED" { green(color, "✓") }
+                        else if r.action == "FAILED" { red(color, "✗") }
+                        else { dim(color, "·") }
+                    rows.push(ResultRow {
+                        icon: ic,
+                        label: r.label.clone(),
+                        right: if r.bytes_freed > 0 { format_bytes(r.bytes_freed, binary) } else { r.action.clone() },
+                        detail: "${r.action} · ${shorten_home(r.path, home)}",
+                    })
+                }
+                tui_result_screen(ResultScreen {
+                    title: "bowie purge · results",
+                    badge_kind: if rep.failed_count > 0 { "warn" } else { "done" },
+                    badge_text: if rep.failed_count > 0 { "COMPLETE WITH ERRORS" } else { "✓ PURGE COMPLETE" },
+                    headline: "Freed ${format_bytes(rep.total_bytes_freed, binary)} across ${rep.removed_count} artifact(s)",
+                    subtext: "Removed: ${rep.removed_count} · Skipped: ${rep.skipped_count} · Guarded: ${plan.guarded.len()} · Failed: ${rep.failed_count}",
+                    footer_note: "Recorded to 0600 audit history.",
+                    rows,
+                }, color)?
             } else {
                 if dry_run { write_out_str(render_purge_plan(plan, home, ropts))? }
                 let sz: str = format_bytes(rep.total_bytes_freed, binary)
@@ -484,17 +678,16 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
                 },
                 .None => home.clone(),
             }
-            // In `--json` mode, return all entries unless `--top` was explicitly passed (matches Mole).
             let top_n: u64 = match top {
                 .Some(n) => n,
-                .None => if json { 0 } else { 30 },
+                .None => if json { 0 } else { 50 },
             }
             if json {
                 let rep: AnalyzeReport = analyze_path(target, ignore_list.view_of(), top_n, 10_000_000)
                 emit_json<AnalyzeReport>(rep, true)?
                 return if rep.scan_status == "unavailable" { 1u8 } else { 0u8 }
             }
-            if is_tty && !no_interactive {
+            if in_tui && !no_interactive {
                 let logger: OpLogger = OpLogger.start(log_dir, "analyze", OpLogMode { dry_run: false, enabled: oplog_on }, pid)
                 run_interactive_analyze(target, home, trash_dir, ignore_list.view_of(), top_n, ropts, mut logger)?
                 return 0u8
@@ -504,6 +697,9 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
             if rep.scan_status == "unavailable" { 1u8 } else { 0u8 }
         },
         .Installer { path, permanent, dry_run, force, json } => {
+            if in_tui && !dry_run && !force && !json {
+                tui_draw_loading("bowie installer", "Scanning Downloads, Desktop & caches for leftover installers...", color)?
+            }
             let plan: InstallerPlan = scan_installers(home, path, ignore_list.view_of())
             if plan.candidates.is_empty() {
                 if json {
@@ -516,6 +712,16 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
                         total_bytes_freed: 0,
                         results: [],
                     }, true)?
+                } else if in_tui {
+                    tui_result_screen(ResultScreen {
+                        title: "bowie installer",
+                        badge_kind: "done",
+                        badge_text: "NO INSTALLERS FOUND",
+                        headline: "No leftover .dmg, .pkg, or .iso files found",
+                        subtext: "Checked Downloads, Desktop, and browser/mail download locations.",
+                        footer_note: "0 files modified.",
+                        rows: [],
+                    }, color)?
                 } else {
                     write_out_str(render_installer_plan(plan, ropts))?
                 }
@@ -523,15 +729,31 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
             }
             let proceed: bool = if dry_run || force {
                 true
-            } else if is_tty && !json {
-                write_out_str(render_installer_plan(plan, ropts))?
-                let labels: Vec<str> = []
+            } else if in_tui && !json {
+                let items: Vec<ChecklistItem> = []
                 let sel: Vec<bool> = []
                 for c in plan.candidates {
-                    labels.push("${c.name} (${format_bytes(c.size, binary)}, ${c.source})")
+                    items.push(ChecklistItem {
+                        label: c.name.clone(),
+                        detail: "${c.source} · ${shorten_home(c.path, home)}",
+                        size: c.size,
+                        tag: c.source.clone(),
+                    })
                     sel.push(c.selected)
                 }
-                let ok: bool = review_selection(labels.view_of(), mut sel, color)?
+                let dest_note: str = if permanent {
+                    "Selected installers will be permanently removed (--permanent)."
+                } else {
+                    "Selected installers will be moved safely to Trash (recoverable via Finder Put Back)."
+                }
+                let ok: bool = tui_checklist(ChecklistSpec {
+                    title: "bowie installer · leftover packages",
+                    subtitle: "Review installers (.iso/.zip start unchecked by default). Space to toggle, Enter to confirm.",
+                    badge_text: if permanent { "PERMANENT" } else { "MOVES TO TRASH" },
+                    confirm_title: if permanent { "Confirm Permanent Deletion" } else { "Confirm Move to Trash" },
+                    destination_note: dest_note,
+                    allow_select_all: true,
+                }, items.view_of(), mut sel, ropts)?
                 for i in 0..plan.candidates.len() { plan.candidates[i].selected = sel[i] }
                 ok
             } else {
@@ -539,14 +761,41 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
                 return 2u8
             }
             if !proceed {
-                write_out_str(dim(color, "Cancelled. No installers were removed.\n"))?
+                if !in_tui { write_out_str(dim(color, "Cancelled. No installers were removed.\n"))? }
                 return 0u8
+            }
+            if in_tui && !dry_run {
+                tui_draw_loading("bowie installer", "Moving selected installers to Trash...", color)?
             }
             let imode: bowie.safety.DeleteMode = if dry_run { .DryRun } else if permanent { .Permanent } else { .Trash }
             let logger: OpLogger = OpLogger.start(log_dir, "installer", OpLogMode { dry_run, enabled: oplog_on }, pid)
             let rep: InstallerReport = execute_installers(plan, ignore_list.view_of(), imode, trash_dir, mut logger)
             if json {
                 emit_json<InstallerReport>(rep, true)?
+            } else if in_tui {
+                let rows: Vec<ResultRow> = []
+                for r in rep.results {
+                    let ic: str = if r.action == "TRASHED" { green(color, "↺") }
+                        else if r.action == "REMOVED" { green(color, "✓") }
+                        else if r.action == "FAILED" { red(color, "✗") }
+                        else { dim(color, "·") }
+                    rows.push(ResultRow {
+                        icon: ic,
+                        label: r.label.clone(),
+                        right: if r.bytes_freed > 0 { format_bytes(r.bytes_freed, binary) } else { r.action.clone() },
+                        detail: "${r.action} · ${shorten_home(r.path, home)}",
+                    })
+                }
+                let verb: str = if permanent { "Removed" } else { "Moved to Trash" }
+                tui_result_screen(ResultScreen {
+                    title: "bowie installer · results",
+                    badge_kind: if rep.failed_count > 0 { "warn" } else { "done" },
+                    badge_text: if rep.failed_count > 0 { "COMPLETE WITH ERRORS" } else { "✓ COMPLETE" },
+                    headline: "${verb}: ${rep.removed_count} installer(s) · ${format_bytes(rep.total_bytes_freed, binary)}",
+                    subtext: "Processed: ${rep.removed_count} · Skipped: ${rep.skipped_count} · Failed: ${rep.failed_count}",
+                    footer_note: if permanent { "Permanently removed and logged." } else { "Recoverable from Trash · Recorded to 0600 audit history." },
+                    rows,
+                }, color)?
             } else {
                 if dry_run { write_out_str(render_installer_plan(plan, ropts))? }
                 let sz: str = format_bytes(rep.total_bytes_freed, binary)
@@ -573,6 +822,62 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
                 std.sys.Stdio.eprintln("bowie: unknown optimize target '${sanitize_terminal_text(t_str)}' (expected: all, dns, caches, purgeable)")
                 return 2u8
             }
+            if in_tui && !dry_run && !json {
+                let is_mac: bool = std.os.target() is .MacOs
+                let items: Vec<ChecklistItem> = [
+                    ChecklistItem {
+                        label: "Flush DNS resolver cache",
+                        detail: if is_mac { "Runs /usr/bin/dscacheutil -flushcache" } else { "Runs resolvectl flush-caches if available" },
+                        size: 0,
+                        tag: "safe",
+                    },
+                    ChecklistItem {
+                        label: if is_mac { "Refresh QuickLook thumbnail cache" } else { "Rebuild Fontconfig cache" },
+                        detail: if is_mac { "Runs /usr/bin/qlmanage -r cache" } else { "Runs fc-cache -f" },
+                        size: 0,
+                        tag: "safe",
+                    },
+                ]
+                let sel: Vec<bool> = [true, true]
+                let ok: bool = tui_checklist(ChecklistSpec {
+                    title: "bowie optimize · refresh OS caches",
+                    subtitle: "Bounded safe refreshes only (never generates memory pressure or thins Time Machine snapshots).",
+                    badge_text: "CONFIRM BEFORE RUNNING",
+                    confirm_title: "Confirm Cache Refresh",
+                    destination_note: "Runs only the checked OS cache refresh commands (no user files are deleted).",
+                    allow_select_all: true,
+                }, items.view_of(), mut sel, ropts)?
+                if !ok { return 0u8 }
+
+                tui_draw_loading("bowie optimize", "Running selected OS cache refreshes...", color)?
+                let chosen: OptimizeTarget = if sel[0] && sel[1] { .All }
+                    else if sel[0] { .Dns }
+                    else { .Caches }
+                let logger: OpLogger = OpLogger.start(log_dir, "optimize", OpLogMode { dry_run: false, enabled: oplog_on }, pid)
+                let rep: OptimizeReport = run_optimize(chosen, OptimizeOptions { dry_run: false, confirm_snapshots }, mut logger)
+                let rows: Vec<ResultRow> = []
+                for r in rep.results {
+                    let ic: str = if r.status == "applied" { green(color, "✓") }
+                        else if r.status == "unavailable" { yellow(color, "!") }
+                        else { dim(color, "·") }
+                    rows.push(ResultRow {
+                        icon: ic,
+                        label: r.task.clone(),
+                        right: r.status.clone(),
+                        detail: r.detail.clone(),
+                    })
+                }
+                tui_result_screen(ResultScreen {
+                    title: "bowie optimize · results",
+                    badge_kind: "done",
+                    badge_text: "✓ OPTIMIZE COMPLETE",
+                    headline: "Applied ${rep.applied} task(s) · Skipped ${rep.skipped} · Unavailable ${rep.unavailable}",
+                    subtext: "No user files or Time Machine snapshots were touched.",
+                    footer_note: "Recorded to 0600 audit history.",
+                    rows,
+                }, color)?
+                return 0u8
+            }
             let logger: OpLogger = OpLogger.start(log_dir, "optimize", OpLogMode { dry_run, enabled: oplog_on }, pid)
             let rep: OptimizeReport = run_optimize(opt_t, OptimizeOptions { dry_run, confirm_snapshots }, mut logger)
             if json {
@@ -583,7 +888,74 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
             0u8
         },
         .Uninstall { app: app_arg, list, with_data, permanent, dry_run, force, json } => {
-            if list || ((app_arg is .None) && (!is_tty || json)) {
+            if in_tui && (app_arg is .None) && !list && !json {
+                tui_draw_loading("bowie uninstall", "Discovering installed applications & bundle metadata...", color)?
+                let apps: Vec<InstalledApp> = discover_installed_apps(home, ignore_list.view_of(), true)
+                let Some(picked_app) = tui_pick_uninstall_app(apps.view_of(), ropts)? else {
+                    return 0u8
+                }
+                let plan: UninstallPlan = plan_uninstall(picked_app, home, with_data, ignore_list.view_of())
+                if !plan.refused_reason.is_empty() {
+                    tui_result_screen(ResultScreen {
+                        title: "bowie uninstall · protected",
+                        badge_kind: "warn",
+                        badge_text: "REFUSED",
+                        headline: "Cannot uninstall ${plan.app.name}",
+                        subtext: plan.refused_reason.clone(),
+                        footer_note: "0 files modified.",
+                        rows: [],
+                    }, color)?
+                    return 1u8
+                }
+                let previews: Vec<str> = []
+                let extra: u64 = 0
+                for p in plan.app_files {
+                    if previews.len() < 6 { previews.push(shorten_home(p, home)) }
+                    else { extra += 1 }
+                }
+                let ok: bool = tui_confirm_modal(ConfirmModalSpec {
+                    title: "Confirm Uninstall: ${plan.app.name}",
+                    headline: "${plan.app_files.len()} path(s) · ${format_bytes(plan.total_size, binary)}",
+                    destination: if permanent {
+                        "Permanently removes bundle and listed caches (--permanent)."
+                    } else {
+                        "Moves app bundle and leftover caches safely to Trash (recoverable)."
+                    },
+                    preview_lines: previews,
+                    extra_count: extra,
+                }, color)?
+                if !ok { return 0u8 }
+
+                tui_draw_loading("bowie uninstall", "Moving ${plan.app.name} to Trash...", color)?
+                let logger: OpLogger = OpLogger.start(log_dir, "uninstall", OpLogMode { dry_run: false, enabled: oplog_on }, pid)
+                let umode: bowie.safety.DeleteMode = if permanent { .Permanent } else { .Trash }
+                let rep: UninstallReport = execute_uninstall(plan, ignore_list.view_of(), umode, trash_dir, mut logger)
+                let rows: Vec<ResultRow> = []
+                for r in rep.results {
+                    let ic: str = if r.action == "TRASHED" { green(color, "↺") }
+                        else if r.action == "REMOVED" { green(color, "✓") }
+                        else if r.action == "FAILED" { red(color, "✗") }
+                        else { dim(color, "·") }
+                    rows.push(ResultRow {
+                        icon: ic,
+                        label: shorten_home(r.path, home),
+                        right: r.action.clone(),
+                        detail: if r.reason.is_empty() { r.path.clone() } else { "${r.reason} · ${r.path}" },
+                    })
+                }
+                tui_result_screen(ResultScreen {
+                    title: "bowie uninstall · results",
+                    badge_kind: if rep.failed_count > 0 || rep.removed_count == 0 { "warn" } else { "done" },
+                    badge_text: if rep.failed_count > 0 || rep.removed_count == 0 { "INCOMPLETE" } else { "✓ UNINSTALLED" },
+                    headline: "${rep.app_name}: ${rep.removed_count} item(s) · ${format_bytes(rep.total_bytes_freed, binary)}",
+                    subtext: "Processed: ${rep.removed_count} · Skipped: ${rep.skipped_count} · Failed: ${rep.failed_count}",
+                    footer_note: if permanent { "Permanently removed and logged." } else { "Recoverable from Trash · Recorded to 0600 audit history." },
+                    rows,
+                }, color)?
+                return if rep.failed_count > 0 { 1u8 } else { 0u8 }
+            }
+
+            if list || (app_arg is .None) {
                 if is_tty && !json { scan_progress_start("Discovering installed applications", color)? }
                 let apps: Vec<InstalledApp> = discover_installed_apps(home, ignore_list.view_of(), true)
                 if is_tty && !json { scan_progress_clear()? }
@@ -601,24 +973,16 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
                 }
                 return 0u8
             }
+
             let raw_query: str = match app_arg {
                 .Some(s) => s.clone(),
-                .None => {
-                    scan_progress_start("Discovering installed applications", color)?
-                    let apps: Vec<InstalledApp> = discover_installed_apps(home, ignore_list.view_of(), true)
-                    scan_progress_clear()?
-                    match pick_uninstall_app(apps.view_of(), ropts)? {
-                        .Some(p) => p,
-                        .None => return 0u8,
-                    }
-                },
+                .None => "",
             }
             let query: str = ascii_lower(raw_query.trim())
             if query.is_empty() {
                 std.sys.Stdio.eprintln("bowie: uninstall requires a non-empty app name or bundle ID")
                 return 2u8
             }
-            // Fast discovery without measuring every unrelated app first!
             let apps: Vec<InstalledApp> = discover_installed_apps(home, ignore_list.view_of(), false)
             let matches: Vec<InstalledApp> = []
             for a in apps {
@@ -701,16 +1065,18 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
                 }
                 return 0u8
             }
-            let Some(target_p) = path else {
-                std.sys.Stdio.eprintln("bowie: 'ignore ${act}' requires a <PATH> argument")
+            let Some(raw_p) = path else {
+                std.sys.Stdio.eprintln("bowie: ignore ${act} requires a path argument")
                 return 2u8
             }
+            let norm_p: str = try { absolutize_cli_path(raw_p, home)? } catch {
+                std.sys.IoError { kind, path: ep } => {
+                    std.sys.Stdio.eprintln("bowie: cannot resolve ignore path '${sanitize_terminal_text(ep)}': ${kind.message()}")
+                    return 2u8
+                },
+            }
             if act == "add" {
-                let (added, norm_p) = try { ignore_add(config_dir, home, target_p)? } catch {
-                    IgnoreInputError { reason } => {
-                        std.sys.Stdio.eprintln("bowie: invalid ignore path: ${reason}")
-                        return 2u8
-                    },
+                let (added, stored_p) = try { ignore_add(config_dir, norm_p, home)? } catch {
                     std.sys.IoError { kind, path: ep } => {
                         std.sys.Stdio.eprintln("bowie: cannot update ignore list '${sanitize_terminal_text(ep)}': ${kind.message()}")
                         return 1u8
@@ -719,27 +1085,22 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
                         std.sys.Stdio.eprintln("bowie: ignore list contains invalid UTF-8")
                         return 1u8
                     },
+                    IgnoreInputError { reason } => {
+                        std.sys.Stdio.eprintln("bowie: invalid ignore path: ${sanitize_terminal_text(reason)}")
+                        return 2u8
+                    },
                 }
                 if json {
-                    emit_json<IgnoreResponse>(IgnoreResponse {
-                        ok: true,
-                        action: "add",
-                        path: norm_p,
-                        changed: added,
-                    }, true)?
+                    emit_json<IgnoreResponse>(IgnoreResponse { ok: true, action: "add", path: stored_p, changed: added }, true)?
                 } else if added {
-                    write_out_str("${green(color, "✓")} Protected '${sanitize_terminal_text(norm_p)}'\n")?
+                    write_out_str("${green(color, "✓")} Protected '${sanitize_terminal_text(stored_p)}' in ignore list\n")?
                 } else {
-                    write_out_str("${dim(color, "Already protected: ${sanitize_terminal_text(norm_p)}")}\n")?
+                    write_out_str("${dim(color, "Already protected:")} ${sanitize_terminal_text(stored_p)}\n")?
                 }
                 return 0u8
             }
-            if act == "remove" || act == "rm" {
-                let (removed, norm_p) = try { ignore_remove(config_dir, home, target_p)? } catch {
-                    IgnoreInputError { reason } => {
-                        std.sys.Stdio.eprintln("bowie: invalid ignore path: ${reason}")
-                        return 2u8
-                    },
+            if act == "remove" || act == "rm" || act == "del" {
+                let (removed, rm_p) = try { ignore_remove(config_dir, norm_p, home)? } catch {
                     std.sys.IoError { kind, path: ep } => {
                         std.sys.Stdio.eprintln("bowie: cannot update ignore list '${sanitize_terminal_text(ep)}': ${kind.message()}")
                         return 1u8
@@ -748,18 +1109,17 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
                         std.sys.Stdio.eprintln("bowie: ignore list contains invalid UTF-8")
                         return 1u8
                     },
+                    IgnoreInputError { reason } => {
+                        std.sys.Stdio.eprintln("bowie: invalid ignore path: ${sanitize_terminal_text(reason)}")
+                        return 2u8
+                    },
                 }
                 if json {
-                    emit_json<IgnoreResponse>(IgnoreResponse {
-                        ok: true,
-                        action: "remove",
-                        path: norm_p,
-                        changed: removed,
-                    }, true)?
+                    emit_json<IgnoreResponse>(IgnoreResponse { ok: true, action: "remove", path: rm_p, changed: removed }, true)?
                 } else if removed {
-                    write_out_str("${green(color, "✓")} Removed '${sanitize_terminal_text(norm_p)}' from ignore list\n")?
+                    write_out_str("${green(color, "✓")} Removed '${sanitize_terminal_text(rm_p)}' from ignore list\n")?
                 } else {
-                    write_out_str("${yellow(color, "Not found in ignore list:")} ${sanitize_terminal_text(norm_p)}\n")?
+                    write_out_str("${yellow(color, "Not found in ignore list:")} ${sanitize_terminal_text(rm_p)}\n")?
                 }
                 return 0u8
             }
@@ -767,7 +1127,7 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
             2u8
         },
         .History { limit, json } => {
-            let rep: HistoryReport = try { load_history(log_dir, limit ?? 20)? } catch {
+            let rep: HistoryReport = try { load_history(log_dir, limit ?? 30)? } catch {
                 std.sys.IoError { kind, path: ep } => {
                     std.sys.Stdio.eprintln("bowie: cannot read history '${sanitize_terminal_text(ep)}': ${kind.message()}")
                     return 1u8
@@ -775,12 +1135,36 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
             }
             if json {
                 emit_json<HistoryReport>(rep, true)?
+            } else if in_tui {
+                let rows: Vec<ResultRow> = []
+                for s in rep.sessions {
+                    rows.push(ResultRow {
+                        icon: cyan(color, "•"),
+                        label: "${s.started_at}  ${s.command}",
+                        right: format_bytes(s.total_bytes, binary),
+                        detail: "removed: ${s.removed} · trashed: ${s.trashed} · dry-run: ${s.dry_run} · skipped: ${s.skipped} · failed: ${s.failed}",
+                    })
+                }
+                tui_result_screen(ResultScreen {
+                    title: "bowie history · audit log",
+                    badge_kind: "readonly",
+                    badge_text: "READ-ONLY",
+                    headline: "${rep.sessions.len()} recorded session(s)",
+                    subtext: "Audit log: ${shorten_home(rep.log_path, home)}",
+                    footer_note: "Read-only audit viewer — 0 files modified.",
+                    rows,
+                }, color)?
             } else {
                 write_out_str(render_history_report(rep, ropts))?
             }
             0u8
         },
         .Config { set_age_days, binary_units, oplog, json } => {
+            let has_updates: bool = (set_age_days is .Some(_)) || (binary_units is .Some(_)) || (oplog is .Some(_))
+            if in_tui && !has_updates && !json {
+                run_interactive_config(config_dir, mut cfg, color)?
+                return 0u8
+            }
             let updated: bool = false
             if set_age_days is .Some(d) {
                 cfg.purge_min_age_days = d
@@ -828,52 +1212,37 @@ pub fn dispatch_cli(app: BowieCli) -> u8 needs { std.sys.Fs, std.sys.Env, std.sy
     }
 }
 
-/// Interactive top-level menu when `bowie` is invoked with no subcommand on a TTY.
-priv fn run_interactive_menu(global: GlobalFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+/// Interactive full-screen raw-mode TUI home session when `bowie` is invoked with no subcommand.
+/// Enters alternate screen + raw mode ONCE and glides seamlessly between screens.
+priv fn run_interactive_menu(global: GlobalFlags) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     let color: bool = use_color(global.no_color)
-    let w: u64 = 72
-    loop {
+    let stdin_fd: std.os.Fd = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move stdin_fd) }
+    let saved_opt: Option<std.sys.TtyMode> = try { .Some(std.sys.Tty.raw_mode(stdin_fd)?) } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let Some(saved) = saved_opt else {
         write_out_str(render_banner(VERSION_TRIPLE, color))?
-        write_out_str(card_top("commands", w, color))?
-        write_out_str(card_line("${crimson(color, "1.")} ${bold(color, "Clean    ")}  ${dim(color, "Scan & review system, dev, AI, and browser caches")}", w, color))?
-        write_out_str(card_line("${crimson(color, "2.")} ${bold(color, "Purge    ")}  ${dim(color, "Find rebuildable artifacts (node_modules, target, .venv)")}", w, color))?
-        write_out_str(card_line("${crimson(color, "3.")} ${bold(color, "Analyze  ")}  ${dim(color, "Explore disk usage interactively")}", w, color))?
-        write_out_str(card_line("${crimson(color, "4.")} ${bold(color, "Status   ")}  ${dim(color, "Live system health & telemetry dashboard")}", w, color))?
-        write_out_str(card_line("${crimson(color, "5.")} ${bold(color, "Installer")}  ${dim(color, "Find and trash leftover installer packages")}", w, color))?
-        write_out_str(card_line("${crimson(color, "6.")} ${bold(color, "Slim     ")}  ${dim(color, "Inspect macOS universal binaries for Intel slices")}", w, color))?
-        write_out_str(card_line("${crimson(color, "7.")} ${bold(color, "Optimize ")}  ${dim(color, "Refresh DNS and thumbnail/font caches")}", w, color))?
-        write_out_str(card_line("${crimson(color, "8.")} ${bold(color, "Uninstall")}  ${dim(color, "Interactive macOS app uninstaller (Trash default)")}", w, color))?
-        write_out_str(card_line("${crimson(color, "9.")} ${bold(color, "History  ")}  ${dim(color, "Inspect operation audit log")}", w, color))?
-        write_out_str(card_divider(w, color))?
-        write_out_str(card_line("${crimson(color, "c.")} ${bold(color, "Config   ")}  ${dim(color, "View preferences")}     ${crimson(color, "q.")} ${dim(color, "Quit")}", w, color))?
-        write_out_str(card_bottom(w, color))?
-        write_out_str("\n${dim(color, "Select [1-9, c, q]: ")}")?
+        write_out_str(help_text())?
+        return 0u8
+    }
+    write_out_str("\x1b[?1049h\x1b[?25l")?
+    defer {
+        let _ = try write_out_str("\x1b[?25h\x1b[?1049l")
+        let _ = try std.sys.Tty.restore(stdin_fd, saved)
+    }
 
-        let choice: str = match read_stdin_line() {
-            .Some(s) => ascii_lower(s),
-            .None => return 0u8,
+    let cursor: u64 = 0
+    loop {
+        let Some(cmd_name) = tui_home_menu(VERSION_TRIPLE, color, mut cursor)? else {
+            return 0u8
         }
-        if choice.is_empty() { continue }
-        if choice == "q" || choice == "quit" { return 0u8 }
         let args: Vec<str> = []
         if global.no_color { args.push("--no-color") }
         if global.binary { args.push("--binary") }
-        if choice == "1" || choice == "clean" { args.push("clean") }
-        else if choice == "2" || choice == "purge" { args.push("purge") }
-        else if choice == "3" || choice == "analyze" { args.push("analyze") }
-        else if choice == "4" || choice == "status" { args.push("status") }
-        else if choice == "5" || choice == "installer" { args.push("installer") }
-        else if choice == "6" || choice == "slim" { args.push("slim") }
-        else if choice == "7" || choice == "optimize" { args.push("optimize") }
-        else if choice == "8" || choice == "uninstall" { args.push("uninstall") }
-        else if choice == "9" || choice == "history" { args.push("history") }
-        else if choice == "c" || choice == "config" { args.push("config") }
-        else if choice == "cat" { args.push("cat") }
-        else { continue }
-
+        args.push(cmd_name)
         if (try parse_cli(args.view_of())).ok() is .Some(parsed) {
-            let _ = dispatch_cli(parsed)?
-            pause_for_enter(color)?
+            let _ = dispatch_cli_inner(parsed, .InAltScreen)?
         }
     }
 }
@@ -889,7 +1258,7 @@ priv fn only_global_flags(args: [str]) -> Option<GlobalFlags> {
     .Some(g)
 }
 
-pub fn run_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+pub fn run_args(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
     if only_global_flags(args) is .Some(g) {
         if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) {
             return run_interactive_menu(g)?
@@ -917,6 +1286,7 @@ pub fn main() -> u8 {
         std.sys.SystemFs,
         std.sys.SystemEnv,
         std.sys.SystemStdio,
+        std.sys.Tty.Live,
         std.sys.Clock.Live,
         std.sys.SystemProcess,
     } {

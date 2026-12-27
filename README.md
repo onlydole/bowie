@@ -5,8 +5,8 @@
 <h1 align="center">bowie</h1>
 
 <p align="center">
-  <strong>Daily diagnostics &amp; precision cleanup for macOS and Linux — written in <a href="https://github.com/anomalyco/blood">Blood</a>.</strong><br />
-  1.71 MB single binary &middot; 1.69 ms startup &middot; 1 linked dylib &middot; zero GC &middot; zero telemetry &middot; 6-layer sealed safety.
+  <strong>Reclaim gigabytes of disk space, clear leftover app junk, and monitor Mac &amp; Linux health in seconds — safely.</strong><br />
+  Previewed first &middot; Trash-safe &middot; 1.69 ms startup &middot; 1.71 MB single binary &middot; zero telemetry &middot; written in <a href="https://github.com/anomalyco/blood">Blood</a>.
 </p>
 
 <p align="center">
@@ -21,7 +21,7 @@
 
 > Named after the **Bowie-Dick test** — a daily diagnostic check that verifies every line is clear of blockages before work begins.
 
-**Bowie** unifies the best ideas from [MacPaw/cleanmymac-cli](https://github.com/MacPaw/cleanmymac-cli) and [tw93/Mole](https://github.com/tw93/Mole) into a single, native, memory-safe [Blood](https://github.com/anomalyco/blood) executable with **zero external packages**, **zero `unsafe`**, and **zero network authority at the type-system boundary**.
+**Bowie** helps you recover gigabytes of wasted storage, clear stale build folders (`node_modules`, `target`, `.venv`), uninstall macOS apps along with their leftover caches, and inspect live system health from a fast arrow-key TUI or scriptable CLI — without ever risking protected files or sending telemetry. Inspired by [MacPaw/cleanmymac-cli](https://github.com/MacPaw/cleanmymac-cli) and [tw93/Mole](https://github.com/tw93/Mole), built in pure [Blood](https://github.com/anomalyco/blood) with zero external packages and zero `unsafe`.
 
 <p align="center">
   <a href="https://github.com/onlydole/bowie/releases/download/v1.0.0/bowie-launch.mp4"><img src="assets/bowie-storyboard.png" alt="Watch the 24s 1080p60 bowie launch film" width="100%" /></a>

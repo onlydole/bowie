@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to build and upload binaries to"
+        required: true
+        default: "v1.0.0"
 
 permissions:
   contents: write
@@ -41,7 +47,7 @@ jobs:
       - name: Package Archive
         shell: bash
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${{ inputs.release_tag || github.ref_name }}"
           ARCHIVE="bowie-${TAG}-${{ matrix.target }}.tar.gz"
           tar -czf "${ARCHIVE}" bowie LICENSE README.md
           if command -v shasum >/dev/null 2>&1; then
@@ -55,6 +61,6 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${GITHUB_REF_NAME}"
+          TAG="${{ inputs.release_tag || github.ref_name }}"
           ARCHIVE="bowie-${TAG}-${{ matrix.target }}.tar.gz"
           gh release upload "${TAG}" "${ARCHIVE}" "${ARCHIVE}.sha256" --clobber
