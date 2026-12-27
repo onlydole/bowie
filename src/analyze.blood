@@ -342,6 +342,7 @@ pub struct AnalyzeOpts {
     pub now_secs: u64 = 0,
     pub use_cache: bool = true,
     pub use_native_du: bool = true,
+    pub allow_fanout: bool = true,
 }
 
 /// Parses the leading 1024-byte block count from `du -skPx` output (`<kb>\t<path>`).
@@ -380,7 +381,7 @@ priv fn build_du_cmd(dir: str) -> std.sys.Command {
         std.sys.arg(mut cmd, ".fseventsd")
         std.sys.arg(mut cmd, "--")
         std.sys.arg(mut cmd, dir)
-        std.sys.timeout(mut cmd, 15_000_000_000u64)
+        std.sys.timeout(mut cmd, 12_000_000_000u64)
         return cmd
     }
     let cmd: std.sys.Command = std.sys.command("du")
@@ -390,7 +391,7 @@ priv fn build_du_cmd(dir: str) -> std.sys.Command {
     std.sys.arg(mut cmd, "--exclude=dev")
     std.sys.arg(mut cmd, "--")
     std.sys.arg(mut cmd, dir)
-    std.sys.timeout(mut cmd, 15_000_000_000u64)
+    std.sys.timeout(mut cmd, 12_000_000_000u64)
     cmd
 }
 
@@ -571,6 +572,34 @@ pub fn analyze_path_cached(
                         continue
                     }
                 }
+                // On macOS, `~/Library` contains dozens of large subtrees (Caches, Containers,
+                // Developer, Application Support). Fan it out 1 level across 8 parallel `du`
+                // workers immediately so it finishes in seconds AND pre-warms drilling into Library!
+                if aopts.allow_fanout && (std.os.target() is .MacOs) && child.name == "Library" {
+                    let sub_rep: AnalyzeReport = analyze_path_cached(
+                        cpath,
+                        ignore_list,
+                        0,
+                        0,
+                        AnalyzeOpts { now_secs, use_cache, use_native_du: true, allow_fanout: false },
+                        mut dir_reports,
+                        mut cache,
+                    )
+                    total_size = std.u64.saturating_add(total_size, sub_rep.total_size)
+                    total_files = std.u64.saturating_add(total_files, sub_rep.total_files)
+                    total_dirs = std.u64.saturating_add(total_dirs, sub_rep.total_dirs)
+                    error_count = std.u64.saturating_add(error_count, sub_rep.error_count)
+                    if sub_rep.scan_status != "complete" { overall_status = .Partial }
+                    entries.push(AnalyzeEntry {
+                        name: child.name.clone(),
+                        path: cpath,
+                        size: sub_rep.total_size,
+                        files: sub_rep.total_files,
+                        is_dir: true,
+                        scan_status: sub_rep.scan_status,
+                    })
+                    continue
+                }
                 du_names.push(child.name.clone())
                 du_paths.push(cpath.clone())
                 du_mtimes.push(cst.modified.ns)
@@ -703,13 +732,40 @@ pub fn analyze_path_cached(
                     }
                     can_cache = !b.timed_out
                 } else if b.timed_out {
-                    ts = TreeStats {
-                        bytes: 0,
-                        files: 0,
-                        dirs: 1,
-                        newest_mtime_ns: cmtime,
-                        status: .Partial,
-                        errors: 1,
+                    if aopts.allow_fanout {
+                        // A giant top-level directory hit the single-worker cap: fan out its
+                        // immediate subdirectories across 8 parallel `du` workers instead!
+                        let sub_rep: AnalyzeReport = analyze_path_cached(
+                            cpath,
+                            ignore_list,
+                            0,
+                            0,
+                            AnalyzeOpts { now_secs, use_cache, use_native_du: true, allow_fanout: false },
+                            mut dir_reports,
+                            mut cache,
+                        )
+                        let sub_st: ScanStatus = if sub_rep.scan_status == "complete" { .Complete } else { .Partial }
+                        ts = TreeStats {
+                            bytes: sub_rep.total_size,
+                            files: sub_rep.total_files,
+                            dirs: sub_rep.total_dirs,
+                            newest_mtime_ns: cmtime,
+                            status: sub_st,
+                            errors: sub_rep.error_count,
+                        }
+                        can_cache = true
+                    } else {
+                        ts = TreeStats {
+                            bytes: 0,
+                            files: 0,
+                            dirs: 1,
+                            newest_mtime_ns: cmtime,
+                            status: .Partial,
+                            errors: 1,
+                        }
+                        // Cache timed-out leaf as partial so repeat runs never re-hang;
+                        // `[r] Rescan` clears cache and re-measures from disk.
+                        can_cache = true
                     }
                 } else {
                     // Fallback to pure Blood walker if `du` failed with empty stdout.
