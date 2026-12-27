@@ -23,7 +23,13 @@
 
 **Bowie** unifies the best ideas from [MacPaw/cleanmymac-cli](https://github.com/MacPaw/cleanmymac-cli) and [tw93/Mole](https://github.com/tw93/Mole) into a single, native, memory-safe [Blood](https://github.com/anomalyco/blood) executable with **zero external packages**, **zero `unsafe`**, and **zero network authority at the type-system boundary**.
 
-<!-- VIDEO_PLACEHOLDER -->
+<p align="center">
+  <a href="https://github.com/onlydole/bowie/releases/download/v1.0.0/bowie-launch.mp4"><img src="assets/bowie-storyboard.png" alt="Watch the 24s 1080p60 bowie launch film" width="100%" /></a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/onlydole/bowie/releases/download/v1.0.0/bowie-launch.mp4">▶ Watch the 24s 1080p60 Launch Film (MP4)</a>
+</p>
 
 ```text
 ╭─ bowie status ─────────────────────────────────────────────────────────╮
