@@ -502,7 +502,7 @@ test "responsive layout, TuiFrame invariants, CJK/emoji display width, middle pa
         assert lay.compact == (cols < 60)
         assert lay.short == (rows < 18)
 
-        let fr: TuiFrame = TuiFrame.begin(lay, true, true)
+        let fr: TuiFrame = TuiFrame.begin(lay, true, .Full)
         fr.top("bowie / Analyze / very-long-breadcrumb-title-that-must-never-wrap")
         fr.row("Read-only exploration — nothing changes unless you press 'd' and confirm with a very long suffix.")
         fr.divider()

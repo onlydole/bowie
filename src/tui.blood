@@ -84,6 +84,11 @@ pub fn cli_term_width() -> u64 needs { std.sys.Tty, std.sys.Stdio } {
     if c < 36 { 36 } else if c > 100 { 100 } else { c }
 }
 
+@derive(std.Eq, std.Show, Copy)
+pub enum FrameClear { Reuse, Full }
+
+priv fn clear_if(cond: bool) -> FrameClear { if cond { .Full } else { .Reuse } }
+
 /// Synchronized zero-flicker, zero-ghosting TUI frame builder.
 /// Enforces: `display_width(line) <= layout.cols`, `lines.len() <= layout.rows`,
 /// per-line `\x1b[0m\x1b[K`, lower-screen `\x1b[J`, and no trailing newline on final row.
@@ -94,8 +99,8 @@ pub struct TuiFrame {
     pub clear_all: bool,
 }
 
-pub fn TuiFrame.begin(layout: TermLayout, color: bool, clear_all: bool) -> TuiFrame {
-    TuiFrame { layout, color, lines: Vec.with_capacity(layout.rows), clear_all }
+pub fn TuiFrame.begin(layout: TermLayout, color: bool, clear: FrameClear) -> TuiFrame {
+    TuiFrame { layout, color, lines: Vec.with_capacity(layout.rows), clear_all: clear is .Full }
 }
 
 priv fn strip_nl(s: str) -> str {
@@ -539,7 +544,7 @@ pub fn LiveProgress.draw(mut p: LiveProgress, force: bool) needs { std.sys.Stdio
         else { bold(color, p.badge_text) }
     let cache_part: str = if p.cached_hits > 0 { "  ${p.cached_hits} cached" } else { "" }
 
-    let fr: TuiFrame = TuiFrame.begin(lay, color, need_clear)
+    let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(need_clear))
     fr.top(p.title)
     fr.row("${crimson(color, spinner_glyph(p.frame))} ${status_lbl}  ${dim(color, "${elapsed_s}${cache_part}")}")
 
@@ -601,7 +606,7 @@ pub fn tui_help_modal(color: bool) needs { std.sys.Stdio, std.sys.Tty, std.sys.P
     let first: bool = true
     loop {
         let lay: TermLayout = tui_layout()
-        let fr: TuiFrame = TuiFrame.begin(lay, color, first)
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
         first = false
         fr.top("Shortcuts")
         if lay.compact {
@@ -641,7 +646,7 @@ pub fn tui_confirm_modal(spec: ConfirmModalSpec, color: bool) -> bool needs { st
     let first: bool = true
     loop {
         let lay: TermLayout = tui_layout()
-        let fr: TuiFrame = TuiFrame.begin(lay, color, first)
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
         first = false
         fr.top(spec.title)
         fr.row("${pill_danger(color, "Confirm")}  ${bold(color, spec.headline)}")
@@ -745,7 +750,7 @@ pub fn tui_checklist(
             }
         }
 
-        let fr: TuiFrame = TuiFrame.begin(lay, color, first)
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
         first = false
         let hdr_extra: str = "${if !active_tag.is_empty() { " — ${active_tag}" } else { "" }}${if sort_by_name { " (A-Z)" } else { "" }}"
         fr.top("${spec.title}${hdr_extra}")
@@ -912,7 +917,7 @@ pub fn tui_result_screen(screen: ResultScreen, color: bool) -> ResultAction need
         let head_icon: str = if screen.badge_kind == "readonly" { cyan(color, "●") }
             else if screen.badge_kind == "warn" { yellow(color, "!") }
             else { green(color, "✓") }
-        let fr: TuiFrame = TuiFrame.begin(lay, color, first)
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
         first = false
         fr.top(screen.title)
         let b_suffix: str = if !screen.badge_text.is_empty() { "  ${dim(color, screen.badge_text)}" } else { "" }
@@ -1006,7 +1011,13 @@ priv fn more_menu_items() -> Vec<MenuItem> {
     let out: Vec<MenuItem> = []
     for i in 0..raw.len() {
         let (cmd, title, outcome, explain) = raw[i]
-        out.push(MenuItem { key: "${i + 1}", cmd, title, outcome, explain })
+        out.push(MenuItem {
+            key: "${i + 1}",
+            cmd: cmd.clone(),
+            title: title.clone(),
+            outcome: outcome.clone(),
+            explain: explain.clone(),
+        })
     }
     out
 }
@@ -1051,7 +1062,7 @@ pub fn tui_home_menu(
             ""
         }
 
-        let fr: TuiFrame = TuiFrame.begin(lay, color, first)
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
         first = false
         let pad_l: str = if lay.compact { " " } else { "  " }
         if !lay.short { fr.push_raw("") }
@@ -1192,7 +1203,7 @@ priv fn tui_pick_analyze_location(
             .Some(fb) if fb > 0 => "   ${green(color, bold(color, format_bytes(fb, binary)))} free",
             _ => "",
         }
-        let fr: TuiFrame = TuiFrame.begin(lay, color, first)
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
         first = false
         fr.top("Analyze")
         fr.row("${bold(color, "Choose a folder")}${free_hdr}")
@@ -1257,7 +1268,7 @@ priv fn load_analyze_dir(
             ProgressSpec {
                 title: "Analyze ${truncate_middle_path(short_d, 28)}",
                 badge_kind: "readonly",
-                badge_text,
+                badge_text: badge_text.clone(),
                 counter_label: "measured",
                 footer: "Esc stop",
                 total: 0,
@@ -1282,11 +1293,15 @@ priv fn load_analyze_dir(
     (rep, toast)
 }
 
+pub struct AnalyzePaths {
+    pub start_path: str,
+    pub home: str,
+    pub config_dir: str,
+    pub trash_dir: str,
+}
+
 pub fn run_interactive_analyze(
-    start_path: str,
-    home: str,
-    config_dir: str,
-    trash_dir: str,
+    paths: AnalyzePaths,
     ignore_list: [str],
     top_n: u64,
     show_picker: bool,
@@ -1294,6 +1309,9 @@ pub fn run_interactive_analyze(
     mut logger: OpLogger,
     mut sess: SessionCache,
 ) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Poll } fails { std.sys.IoError } {
+    let home: str = paths.home.clone()
+    let config_dir: str = paths.config_dir.clone()
+    let trash_dir: str = paths.trash_dir.clone()
     let binary: bool = opts.binary
     let color: bool = opts.color
     let active_ignore: Vec<str> = Vec.with_capacity(ignore_list.len() + 4)
@@ -1301,7 +1319,7 @@ pub fn run_interactive_analyze(
     let chosen_start: str = if show_picker {
         match tui_pick_analyze_location(home, opts, mut sess)? { .Some(p) => p, .None => return }
     } else {
-        start_path.clone()
+        paths.start_path.clone()
     }
     let current: str = bowie.safety.normalize_lexical_path(chosen_start)
     let (rep, toast) = load_analyze_dir(current, home, active_ignore.view_of(), top_n, false, "Measuring folders", opts, mut sess)
@@ -1329,7 +1347,7 @@ pub fn run_interactive_analyze(
         }
         clamp_list_window(vis.len(), page_h, mut cursor, mut scroll)
 
-        let fr: TuiFrame = TuiFrame.begin(lay, color, first)
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
         first = false
         let bc_max: u64 = if lay.frame_w > 18 { lay.frame_w - 14 } else { 14 }
         fr.top(truncate_middle_path(shorten_home(rep.path, home), bc_max))
@@ -1535,7 +1553,7 @@ pub fn run_interactive_status(opts: RenderOpts) needs { std.sys.Fs, std.sys.Env,
         } else {
             "  ${mode_pill}  ${dim(color, "${last_ms}ms")}   ${kh(color, "p", "pause")}  ${kh(color, "1/2/5", "rate")}  ${kh(color, "c", "compact")}  ${kh(color, "r", "refresh")}  ${kh(color, "?", "help")}  ${kh(color, "Esc", "back")}"
         }
-        let fr: TuiFrame = TuiFrame.begin(lay, color, first)
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
         first = false
         fr.push_block(render_status_dashboard_rich(st, opts, lay.frame_w, sampler.cpu_history.view_of(), sampler.mem_history.view_of(), compact_view))
         fr.push_raw(footer_txt)
@@ -1621,7 +1639,7 @@ pub fn tui_pick_uninstall_app(apps: [InstalledApp], opts: RenderOpts, timing_not
         }
         clamp_list_window(vis.len(), page_h, mut cursor, mut scroll)
 
-        let fr: TuiFrame = TuiFrame.begin(lay, color, first)
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
         first = false
         fr.top("Uninstall (${apps.len()} apps)${if sort_by_name { " A-Z" } else { "" }}")
         if filtering || !filter_text.is_empty() {
@@ -1703,8 +1721,11 @@ priv fn remove_ignore_entry_prompt(ep: str, editable: bool, config_dir: str, hom
         confirm_label: "Remove rule", cancel_label: "Keep protected",
     }, color)?
     if ok {
-        let _ = try ignore_remove(config_dir, home, ep)
-        return green(color, "✓ Removed protection rule")
+        let res: Option<(bool, str)> = try ignore_remove(config_dir, home, ep)
+        if res is .Some(_) {
+            return green(color, "✓ Removed protection rule")
+        }
+        return red(color, "Could not update ignore list")
     }
     ""
 }
@@ -1726,7 +1747,7 @@ pub fn run_interactive_ignore(config_dir: str, home: str, color: bool) needs { s
         let page_h: u64 = if lay.rows > chrome + 2 { lay.rows - chrome } else { 3 }
         clamp_list_window(all_entries.len(), page_h, mut cursor, mut scroll)
 
-        let fr: TuiFrame = TuiFrame.begin(lay, color, first)
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
         first = false
         fr.top("Ignored Paths (${all_entries.len()})")
         fr.row(dim(color, "Press i in Clean, Purge, or Analyze to ignore a path."))
@@ -1800,7 +1821,7 @@ pub fn run_interactive_config(config_dir: str, mut cfg: BowieConfig, color: bool
         }
         let lbl_w: u64 = if lay.compact { if lay.body_w > 16 { lay.body_w - 14 } else { 14 } } else { if lay.body_w > 26 { lay.body_w - 24 } else { 22 } }
 
-        let fr: TuiFrame = TuiFrame.begin(lay, color, first)
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
         first = false
         fr.top("Settings")
         if !lay.short { fr.row(dim(color, truncate_middle_path(config_file_path(config_dir), lay.body_w))) }

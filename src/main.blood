@@ -982,7 +982,10 @@ priv fn dispatch_cli_inner(
             }
             if in_tui && !no_interactive {
                 let logger: OpLogger = OpLogger.start(log_dir, "analyze", OpLogMode { dry_run: false, enabled: oplog_on }, pid)
-                run_interactive_analyze(target, home, config_dir, trash_dir, ignore_list.view_of(), top_n, path is .None, ropts, mut logger, mut sess)?
+                run_interactive_analyze(
+                    AnalyzePaths { start_path: target, home, config_dir, trash_dir },
+                    ignore_list.view_of(), top_n, path is .None, ropts, mut logger, mut sess,
+                )?
                 return 0u8
             }
             let rep: AnalyzeReport = analyze_path_cached(target, ignore_list.view_of(), top_n, 10_000_000, AnalyzeOpts { now_secs, use_cache: allow_cache, use_native_du: true }, mut sess.analyze_reports, mut sess.disk)

@@ -119,7 +119,9 @@ priv fn glob_lit_prefix_low(pat_low: str) -> str {
 /// When a directory has no overlapping rules (the common 99% case), returns `empty = true`
 /// so the hot file-walk loop performs ZERO string allocations or rule scans per file!
 pub fn narrow_compiled_ignore(ci: CompiledIgnore, dir_path: str) -> CompiledIgnore {
-    if ci.empty { return ci }
+    if ci.empty {
+        return CompiledIgnore { exact_low: [], prefix_low: [], glob_low: [], empty: true }
+    }
     let dir_low: str = bowie.safety.unwrap_data_volume_firmlink(ascii_lower(bowie.safety.normalize_lexical_path(dir_path)))
     let dir_pref: str = if dir_low == "/" { "/" } else { "${dir_low}/" }
     let exact: Vec<str> = []
@@ -208,6 +210,15 @@ pub fn measure_tree(
     max_depth: u64,
 ) -> TreeStats needs { std.sys.Fs } {
     let ci: CompiledIgnore = compile_ignore(ignore_list, [])
+    measure_tree_compiled(root, ci, max_depth)
+}
+
+/// Fast path for callers that already compiled `ignore_list` once outside a loop.
+pub fn measure_tree_compiled(
+    root: str,
+    ci: CompiledIgnore,
+    max_depth: u64,
+) -> TreeStats needs { std.sys.Fs } {
     let seen_inodes: Set<str> = Set.new()
     let large_sink: Vec<LargeFile> = []
     let dummy_cache: ScanCache = ScanCache { cache_dir: "", data: PersistedScanCache {} }

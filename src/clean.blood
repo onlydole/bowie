@@ -553,6 +553,11 @@ priv fn clean_directory_contents(
     let failed: u64 = 0
     let total_e: u64 = entries.len()
     let ex_ci: CompiledIgnore = compile_ignore(extra_excludes, [])
+    let ig_ci: CompiledIgnore = if mode is .DryRun {
+        compile_ignore(ignore_list, [])
+    } else {
+        CompiledIgnore { exact_low: [], prefix_low: [], glob_low: [], empty: true }
+    }
     for idx in 0..total_e {
         if prog.cancelled { break }
         let ename: str = entries[idx].name.clone()
@@ -582,17 +587,21 @@ priv fn clean_directory_contents(
                 continue
             },
         }
-        let cst_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(child)?) } catch {
-            std.sys.IoError { .. } => .None,
+        let child_fid: Option<std.sys.FileId> = if mode is .DryRun {
+            .None
+        } else {
+            let cst_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(child)?) } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            match cst_opt {
+                .Some(st) => std.sys.Stat.file_id(st),
+                .None => .None,
+            }
         }
-        let child_fid: Option<std.sys.FileId> = match cst_opt {
-            .Some(st) => std.sys.Stat.file_id(st),
-            .None => .None,
-        }
-        // In DryRun, measure size explicitly; in real execution pass 0 so `execute_delete`'s
-        // preflight measures bytes in ONE pass instead of walking the entire subtree twice!
+        // In DryRun, measure size with pre-compiled ignore; in real execution pass 0 so
+        // `execute_delete`'s preflight measures bytes in ONE pass instead of walking twice!
         let est_bytes: u64 = if mode is .DryRun {
-            measure_tree(child, ignore_list, 0).bytes
+            measure_tree_compiled(child, ig_ci, 0).bytes
         } else {
             0
         }

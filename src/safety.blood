@@ -488,6 +488,7 @@ pub fn canonicalize_existing_prefix(path: str) -> str needs { std.sys.Fs } {
 /// Expands a whitelist so every rule is checked in BOTH its lexical form and its
 /// filesystem-canonicalized form (e.g. `/tmp/...` AND `/private/tmp/...` on macOS).
 pub fn expand_canonical_whitelist(whitelist: [str]) -> Vec<str> needs { std.sys.Fs } {
+    if whitelist.is_empty() { return [] }
     let out: Vec<str> = Vec.with_capacity(whitelist.len() * 2)
     for i in 0..whitelist.len() {
         let w: str = whitelist[i]
