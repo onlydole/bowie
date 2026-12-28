@@ -1157,6 +1157,7 @@ priv fn preflight_tree_safe(root: str, root_dev: u64, whitelist: [str], measure_
 
     let stack: Vec<str> = [root_norm]
     let stack_watched: Vec<bool> = [root_in_watched_ctx]
+    let seen_inodes: Set<str> = Set.new()
     let visited: u64 = 0
     let measured: u64 = 0
     while !stack.is_empty() {
@@ -1204,7 +1205,20 @@ priv fn preflight_tree_safe(root: str, root_dev: u64, whitelist: [str], measure_
                 stack.push(child)
                 stack_watched.push(child_watched)
             } else if measure_bytes {
-                measured = std.u64.saturating_add(measured, cst.len)
+                let unique_inode: bool = if cst.nlink <= 1 {
+                    true
+                } else {
+                    match std.sys.Stat.file_id(cst) {
+                        .Some(fid) => {
+                            let key: str = "${fid.dev}:${fid.low}:${fid.high}"
+                            seen_inodes.insert(move key)
+                        },
+                        .None => true,
+                    }
+                }
+                if unique_inode {
+                    measured = std.u64.saturating_add(measured, cst.len)
+                }
             }
         }
     }

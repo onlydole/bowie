@@ -721,6 +721,8 @@ pub fn tui_checklist(
     let filter_text: str = ""
     let filtering: bool = false
     let first: bool = true
+    let ignored_flags: Vec<bool> = []
+    for _ in 0..items.len() { ignored_flags.push(false) }
 
     loop {
         let lay: TermLayout = tui_layout()
@@ -786,7 +788,8 @@ pub fn tui_checklist(
             for vi in scroll..end_idx {
                 let idx: u64 = visible_idx[vi]
                 let is_cur: bool = vi == cursor
-                let chk: str = if selected[idx] { if is_cur { "[✓]" } else { green(color, "[✓]") } }
+                let chk: str = if ignored_flags[idx] { if is_cur { "[×]" } else { dim(color, "[×]") } }
+                    else if selected[idx] { if is_cur { "[✓]" } else { green(color, "[✓]") } }
                     else { if is_cur { "[ ]" } else { dim(color, "[ ]") } }
                 let sz_s: str = if items[idx].size > 0 { format_bytes(items[idx].size, binary) } else { "" }
                 let lbl_fit: str = pad_right(truncate_visible(sanitize_terminal_text(items[idx].label), left_max), left_max)
@@ -849,8 +852,9 @@ pub fn tui_checklist(
                             match res {
                                 .Ok((added, stored)) => {
                                     selected[idx] = false
-                                    notice = if added { green(color, "✓ Protected ${shorten_home(stored, home)} & deselected") }
-                                        else { dim(color, "Already protected (deselected)") }
+                                    ignored_flags[idx] = true
+                                    notice = if added { green(color, "✓ Protected ${shorten_home(stored, home)} (locked)") }
+                                        else { dim(color, "Already protected (locked)") }
                                 },
                                 .Err(e) => { notice = red(color, "Protect failed: ${e}") },
                             }
@@ -858,8 +862,20 @@ pub fn tui_checklist(
                     },
                     .Char { ch } if ch == '/' => { filtering = true },
                     .Char { ch } if ch == '?' => { tui_help_modal(color)?; first = true },
-                    .Space => if !visible_idx.is_empty() { selected[visible_idx[cursor]] = !selected[visible_idx[cursor]] },
-                    .Char { ch } if (ch == 'a' || ch == 'A') && spec.allow_select_all => { for vi in 0..visible_idx.len() { selected[visible_idx[vi]] = true } },
+                    .Space => if !visible_idx.is_empty() {
+                        let idx: u64 = visible_idx[cursor]
+                        if ignored_flags[idx] {
+                            notice = dim(color, "Protected by ignore list — remove via 'bowie ignore' to select")
+                        } else {
+                            selected[idx] = !selected[idx]
+                        }
+                    },
+                    .Char { ch } if (ch == 'a' || ch == 'A') && spec.allow_select_all => {
+                        for vi in 0..visible_idx.len() {
+                            let idx: u64 = visible_idx[vi]
+                            if !ignored_flags[idx] { selected[idx] = true }
+                        }
+                    },
                     .Char { ch } if ch == 'n' || ch == 'N' => { for vi in 0..visible_idx.len() { selected[visible_idx[vi]] = false } },
                     .Enter => {
                         if sel_count == 0 {
@@ -1158,6 +1174,7 @@ priv struct AnalyzeLocation { label: str, path: str, cached_bytes: Option<u64> }
 priv fn tui_pick_analyze_location(
     home: str,
     opts: RenderOpts,
+    use_cache: bool,
     mut sess: SessionCache,
 ) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Poll } fails { std.sys.IoError } {
     let color: bool = opts.color
@@ -1182,9 +1199,13 @@ priv fn tui_pick_analyze_location(
         let norm_p: str = bowie.safety.normalize_lexical_path(p)
         let Some(st) = (try std.sys.Fs.stat(norm_p)).ok() else { continue }
         if !(st.kind is .Dir) { continue }
-        let cbytes: Option<u64> = match cache_lookup_dir(mut sess.disk, norm_p, st.modified.ns, now_s, DIR_CACHE_TTL_ANALYZE_SECS) {
-            .Some(hit) => .Some(hit.bytes),
-            .None => .None,
+        let cbytes: Option<u64> = if use_cache {
+            match cache_lookup_dir(mut sess.disk, norm_p, st.modified.ns, now_s, DIR_CACHE_TTL_ANALYZE_SECS) {
+                .Some(hit) => .Some(hit.bytes),
+                .None => .None,
+            }
+        } else {
+            .None
         }
         locs.push(AnalyzeLocation { label: lbl.clone(), path: norm_p, cached_bytes: cbytes })
     }
@@ -1250,20 +1271,27 @@ priv fn tui_pick_analyze_location(
     }
 }
 
+@derive(std.Eq, std.Show, Copy)
+priv enum AnalyzeHud { Auto, Force }
+
 /// Shared loader for `run_interactive_analyze` (initial open, drill-in, parent, rescan, post-trash).
 priv fn load_analyze_dir(
     dir: str,
     home: str,
     ignore_list: [str],
     top_n: u64,
-    force_hud: bool,
+    hud: AnalyzeHud,
+    use_cache: bool,
     badge_text: str,
     opts: RenderOpts,
     mut sess: SessionCache,
 ) -> (AnalyzeReport, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Poll } {
     let ns: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+    if !use_cache {
+        session_invalidate_path(mut sess, dir)
+    }
     let short_d: str = shorten_home(dir, home)
-    let prog: LiveProgress = if force_hud || !sess.analyze_reports.contains_str(dir) {
+    let prog: LiveProgress = if (hud is .Force) || !use_cache || !sess.analyze_reports.contains_str(dir) {
         LiveProgress.start(
             ProgressSpec {
                 title: "Analyze ${truncate_middle_path(short_d, 28)}",
@@ -1283,7 +1311,7 @@ priv fn load_analyze_dir(
     let t0: u64 = std.sys.Clock.now()
     let rep: AnalyzeReport = analyze_path_live(
         dir, ignore_list, top_n, 10_000_000,
-        AnalyzeOpts { now_secs: ns, use_cache: true, use_native_du: true },
+        AnalyzeOpts { now_secs: ns, use_cache, use_native_du: true },
         mut sess.analyze_reports, mut sess.disk, mut prog,
     )
     let ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000
@@ -1298,6 +1326,7 @@ pub struct AnalyzePaths {
     pub home: str,
     pub config_dir: str,
     pub trash_dir: str,
+    pub use_cache: bool = true,
 }
 
 pub fn run_interactive_analyze(
@@ -1312,17 +1341,18 @@ pub fn run_interactive_analyze(
     let home: str = paths.home.clone()
     let config_dir: str = paths.config_dir.clone()
     let trash_dir: str = paths.trash_dir.clone()
+    let use_cache: bool = paths.use_cache
     let binary: bool = opts.binary
     let color: bool = opts.color
     let active_ignore: Vec<str> = Vec.with_capacity(ignore_list.len() + 4)
     for i in 0..ignore_list.len() { active_ignore.push(ignore_list[i].clone()) }
     let chosen_start: str = if show_picker {
-        match tui_pick_analyze_location(home, opts, mut sess)? { .Some(p) => p, .None => return }
+        match tui_pick_analyze_location(home, opts, use_cache, mut sess)? { .Some(p) => p, .None => return }
     } else {
         paths.start_path.clone()
     }
     let current: str = bowie.safety.normalize_lexical_path(chosen_start)
-    let (rep, toast) = load_analyze_dir(current, home, active_ignore.view_of(), top_n, false, "Measuring folders", opts, mut sess)
+    let (rep, toast) = load_analyze_dir(current, home, active_ignore.view_of(), top_n, .Auto, use_cache, "Measuring folders", opts, mut sess)
     let cursor: u64 = 0
     let scroll: u64 = 0
     let filter_text: str = ""
@@ -1454,7 +1484,7 @@ pub fn run_interactive_analyze(
                         let entry: AnalyzeEntry = rep.entries[vis[cursor]].clone()
                         if entry.is_dir {
                             current = entry.path; filter_text = ""; cursor = 0; scroll = 0; first = true
-                            let (r2, t2) = load_analyze_dir(current, home, active_ignore.view_of(), top_n, false, "Measuring folders", opts, mut sess)
+                            let (r2, t2) = load_analyze_dir(current, home, active_ignore.view_of(), top_n, .Auto, use_cache, "Measuring folders", opts, mut sess)
                             rep = r2; toast = t2
                         } else {
                             toast = dim(color, "'${sanitize_terminal_text(entry.name)}' is a file — press 'd' to Trash.")
@@ -1464,13 +1494,13 @@ pub fn run_interactive_analyze(
                         let par: str = path_dirname(current)
                         if par != current {
                             current = par; filter_text = ""; cursor = 0; scroll = 0; first = true
-                            let (r2, t2) = load_analyze_dir(current, home, active_ignore.view_of(), top_n, false, "Measuring folders", opts, mut sess)
+                            let (r2, t2) = load_analyze_dir(current, home, active_ignore.view_of(), top_n, .Auto, use_cache, "Measuring folders", opts, mut sess)
                             rep = r2; toast = t2
                         }
                     },
                     .Char { ch } if ch == 'r' || ch == 'R' => {
                         session_invalidate_path(mut sess, current); first = true
-                        let (r2, t2) = load_analyze_dir(current, home, active_ignore.view_of(), top_n, true, "Rescanning folder", opts, mut sess)
+                        let (r2, t2) = load_analyze_dir(current, home, active_ignore.view_of(), top_n, .Force, false, "Rescanning folder", opts, mut sess)
                         rep = r2; toast = t2
                     },
                     .Char { ch } if (ch == 'd' || ch == 'D') && !vis.is_empty() => {
@@ -1498,7 +1528,7 @@ pub fn run_interactive_analyze(
                                             logger.record(o.action, o.path, target.size, o.dest, "analyze")
                                             session_invalidate_path(mut sess, target.path)
                                             session_record_activity(mut sess, target.size, 1, "Trashed ${sanitize_terminal_text(target.name)}")
-                                            let (r2, _) = load_analyze_dir(current, home, active_ignore.view_of(), top_n, true, "Refreshing folder", opts, mut sess)
+                                            let (r2, _) = load_analyze_dir(current, home, active_ignore.view_of(), top_n, .Force, use_cache, "Refreshing folder", opts, mut sess)
                                             rep = r2
                                             toast = green(color, "✓ Moved '${sanitize_terminal_text(target.name)}' to Trash")
                                         },

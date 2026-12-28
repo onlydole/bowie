@@ -243,6 +243,14 @@ priv fn emit_json<T: std.Json>(val: T, pretty: bool) needs { std.sys.Stdio } fai
     write_out_str(out)?
 }
 
+priv fn str_list_changed(a: [str], b: [str]) -> bool {
+    if a.len() != b.len() { return true }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return true }
+    }
+    false
+}
+
 priv fn parse_bool_text(s: str) -> Option<bool> {
     let low: str = ascii_lower(s.trim())
     if low == "true" || low == "1" || low == "yes" || low == "on" { .Some(true) }
@@ -632,6 +640,23 @@ priv fn dispatch_cli_inner(
                         allow_select_all: true,
                         allow_ignore: true,
                     }, items.view_of(), mut sel, ropts, config_dir, home)?
+                    // Reload ignore list so paths protected via `i` inside the checklist take effect immediately!
+                    let fresh_raw: Vec<str> = try { load_ignore_list(config_dir, home)? } catch {
+                        std.sys.IoError { kind, path } => {
+                            std.sys.Stdio.eprintln("bowie: refusing to run: cannot re-read ignore list '${sanitize_terminal_text(path)}': ${kind.message()}")
+                            return 1u8
+                        },
+                        std.Malformed { .. } => {
+                            std.sys.Stdio.eprintln("bowie: refusing to run: ignore list contains invalid UTF-8")
+                            return 1u8
+                        },
+                    }
+                    let fresh_ignore: Vec<str> = effective_ignore_list(fresh_raw.view_of(), config_dir, log_dir)
+                    fresh_ignore.push(cache_dir.clone())
+                    if str_list_changed(fresh_ignore.view_of(), ignore_list.view_of()) {
+                        ignore_list = fresh_ignore
+                        sess.clean_plan = .None
+                    }
                     if act is .Rescan {
                         force_rescan = true
                         sess.clean_plan = .None
@@ -865,6 +890,23 @@ priv fn dispatch_cli_inner(
                         allow_select_all: true,
                         allow_ignore: true,
                     }, items.view_of(), mut sel, ropts, config_dir, home)?
+                    // Reload ignore list so paths protected via `i` inside the checklist take effect immediately!
+                    let fresh_raw: Vec<str> = try { load_ignore_list(config_dir, home)? } catch {
+                        std.sys.IoError { kind, path } => {
+                            std.sys.Stdio.eprintln("bowie: refusing to run: cannot re-read ignore list '${sanitize_terminal_text(path)}': ${kind.message()}")
+                            return 1u8
+                        },
+                        std.Malformed { .. } => {
+                            std.sys.Stdio.eprintln("bowie: refusing to run: ignore list contains invalid UTF-8")
+                            return 1u8
+                        },
+                    }
+                    let fresh_ignore: Vec<str> = effective_ignore_list(fresh_raw.view_of(), config_dir, log_dir)
+                    fresh_ignore.push(cache_dir.clone())
+                    if str_list_changed(fresh_ignore.view_of(), ignore_list.view_of()) {
+                        ignore_list = fresh_ignore
+                        sess.purge_plan = .None
+                    }
                     if act is .Rescan {
                         force_rescan = true
                         sess.purge_plan = .None
@@ -983,7 +1025,7 @@ priv fn dispatch_cli_inner(
             if in_tui && !no_interactive {
                 let logger: OpLogger = OpLogger.start(log_dir, "analyze", OpLogMode { dry_run: false, enabled: oplog_on }, pid)
                 run_interactive_analyze(
-                    AnalyzePaths { start_path: target, home, config_dir, trash_dir },
+                    AnalyzePaths { start_path: target, home, config_dir, trash_dir, use_cache: allow_cache },
                     ignore_list.view_of(), top_n, path is .None, ropts, mut logger, mut sess,
                 )?
                 return 0u8
