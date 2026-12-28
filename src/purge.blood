@@ -153,6 +153,146 @@ pub fn is_project_root(dir: str) -> bool needs { std.sys.Fs } {
     false
 }
 
+/// Checks whether a pre-listed directory already contains a recognized project indicator
+/// (zero extra syscalls during the purge discovery walk!).
+priv fn entries_have_project_indicator(entries: [std.sys.DirEntry]) -> bool {
+    for e in entries {
+        for i in 0..PROJECT_INDICATORS.len() {
+            if e.name == PROJECT_INDICATORS[i] { return true }
+        }
+    }
+    false
+}
+
+priv fn is_project_root_cached(dir: str, mut memo: Map<str, bool>) -> bool needs { std.sys.Fs } {
+    if memo.lookup(dir) is .Some(v) { return v }
+    let res: bool = is_project_root(dir)
+    let _ = memo.insert(dir.clone(), res)
+    res
+}
+
+/// Memoized enclosing `.git` repository lookup so monorepos with many artifacts only walk up once.
+priv fn find_git_repo_root_cached(dir: str, mut memo: Map<str, str>) -> Option<str> needs { std.sys.Fs } {
+    let norm: str = bowie.safety.normalize_lexical_path(dir)
+    if memo.get_view(norm) is .Some(cached) {
+        let s: str = cached.to_owned()
+        return if s.is_empty() { .None } else { .Some(s) }
+    }
+    let found: Option<str> = find_git_repo_root(norm)
+    let stored: str = match found {
+        .Some(r) => r.clone(),
+        .None => "",
+    }
+    let _ = memo.insert(norm, stored)
+    found
+}
+
+/// Builds a bounded `git ls-files` command for parallel batched tracked-file checks.
+priv fn build_git_ls_cmd(repo_root: str, rel: str) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command("git")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "core.fsmonitor=false")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, repo_root)
+    std.sys.arg(mut cmd, "ls-files")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, rel)
+    std.sys.timeout(mut cmd, 5_000_000_000u64)
+    cmd
+}
+
+/// Result of a single-pass guard + measurement walk on an artifact directory.
+priv enum ArtifactWalkOutcome {
+    Guarded { reason: str },
+    Safe { stats: TreeStats },
+}
+
+/// Single-pass fail-CLOSED artifact guard + disk usage measurement (halves I/O vs walking twice!).
+/// Enforces the exact same 10,000-dir cap, unreadable dir refusal, nested `.git` refusal,
+/// secret/keypair filename refusal, hardlink dedup, and newest-file mtime tracking.
+priv fn guard_and_measure_artifact(
+    artifact_path: str,
+    ci: CompiledIgnore,
+) -> ArtifactWalkOutcome needs { std.sys.Fs } {
+    let root_st: std.sys.Stat = try { std.sys.Fs.stat(artifact_path)? } catch {
+        std.sys.IoError { kind, .. } => return .Guarded { reason: "cannot inspect artifact (${kind.message()}; fail-closed)" },
+    }
+    let root_norm: str = bowie.safety.normalize_lexical_path(artifact_path)
+    let local_ci: CompiledIgnore = narrow_compiled_ignore(ci, root_norm)
+    let seen_inodes: Set<str> = Set.new()
+    let stats: TreeStats = TreeStats {
+        bytes: 0,
+        files: 0,
+        dirs: 0,
+        newest_mtime_ns: 0,
+        status: .Complete,
+        errors: 0,
+    }
+    let stack_p: Vec<str> = [root_norm]
+    let visited: u64 = 0
+
+    while !stack_p.is_empty() {
+        if visited >= 10_000 {
+            return .Guarded { reason: "guard scan cap exceeded (10,000 dirs; fail-closed)" }
+        }
+        let idx: u64 = stack_p.len() - 1
+        let cur: str = stack_p[idx].clone()
+        stack_p.truncate(idx)
+        visited += 1
+        stats.dirs = std.u64.saturating_add(stats.dirs, 1)
+
+        let listing: std.os.DirListing = try { std.sys.Fs.list_lossless(cur)? } catch {
+            std.sys.IoError { kind, .. } => return .Guarded { reason: "unreadable subdirectory during guard scan (${kind.message()}; fail-closed)" },
+        }
+        if !listing.invalid.is_empty() {
+            stats.errors = std.u64.saturating_add(stats.errors, listing.invalid.len())
+            stats.status = .Partial
+        }
+        let cur_slash: str = if cur == "/" { "/" } else { "${cur}/" }
+        for e in listing.entries {
+            let n: str = e.name.clone()
+            if n == ".git" {
+                return .Guarded { reason: "contains nested .git repository" }
+            }
+            if is_secret_filename(n) {
+                return .Guarded { reason: "contains keypair or secret file (${sanitize_terminal_text(n)})" }
+            }
+            let child: str = "${cur_slash}${n}"
+            if !local_ci.empty && compiled_ignore_matches(local_ci, child) { continue }
+
+            let cst: std.sys.Stat = try { std.sys.Fs.stat(child)? } catch {
+                std.sys.IoError { .. } => {
+                    stats.errors = std.u64.saturating_add(stats.errors, 1)
+                    stats.status = .Partial
+                    continue
+                },
+            }
+            if cst.kind is .Dir {
+                stack_p.push(child)
+            } else {
+                stats.files = std.u64.saturating_add(stats.files, 1)
+                if cst.modified.ns > stats.newest_mtime_ns {
+                    stats.newest_mtime_ns = cst.modified.ns
+                }
+                if cst.nlink <= 1 {
+                    stats.bytes = std.u64.saturating_add(stats.bytes, cst.len)
+                } else if std.sys.Stat.file_id(cst) is .Some(fid) {
+                    let key: str = "${fid.dev}:${fid.low}:${fid.high}"
+                    if seen_inodes.insert(move key) {
+                        stats.bytes = std.u64.saturating_add(stats.bytes, cst.len)
+                    }
+                } else {
+                    stats.bytes = std.u64.saturating_add(stats.bytes, cst.len)
+                }
+            }
+        }
+    }
+    if stats.files == 0 {
+        stats.newest_mtime_ns = root_st.modified.ns
+    }
+    .Safe { stats }
+}
+
 /// Collects `(path, mtime_ns)` for immediate non-dot subdirectories of `root` for cache validation.
 priv fn collect_root_child_mtimes(root: str) -> Vec<PathMtime> needs { std.sys.Fs } {
     let out: Vec<PathMtime> = []
@@ -340,7 +480,20 @@ priv fn scan_purge_cached(
     scan_purge_live(roots, home, ignore_list, min_age_days, max_depth, use_cache, mut cache, mut prog)
 }
 
-/// Live-streaming project artifact scanner with real-time HUD updates and `Esc` cancel!
+priv struct PendingPurgeEval {
+    path: str,
+    parent_dir: str,
+    dev: u64,
+    inode: u64,
+    inode_hi: u64,
+    mtime_ns: i64,
+    repo_root: str,
+    rel_in_repo: str,
+    needs_git: bool,
+}
+
+/// Live-streaming project artifact scanner with real-time HUD updates, parallel `git ls-files`
+/// batching, single-pass guard+measure walk, and `Esc` cancel!
 pub fn scan_purge_live(
     roots: [str],
     home: str,
@@ -360,6 +513,10 @@ pub fn scan_purge_live(
     let guarded: Vec<PurgeGuardedItem> = []
     let total_size: u64 = 0
     let selected_size: u64 = 0
+    let proj_root_memo: Map<str, bool> = Map.new()
+    let git_root_memo: Map<str, str> = Map.new()
+    let pending_evals: Vec<PendingPurgeEval> = []
+    let can_spawn_git: bool = std.sys.allows_native_spawn()
 
     for i in 0..roots.len() {
         if prog.cancelled { break }
@@ -386,7 +543,7 @@ pub fn scan_purge_live(
         match cached_artifacts_opt {
             .Some(hit_paths) => {
                 artifact_paths = hit_paths
-                prog.record(1, 0, 0, true, "» ${short_root} · ${artifact_paths.len()} artifact(s) (index cached)")
+                prog.record(1, 0, 0, true, "✓ ${short_root}  ${artifact_paths.len()} artifact(s)")
             },
             .None => {
                 let stack_p: Vec<str> = [root.clone()]
@@ -409,6 +566,8 @@ pub fn scan_purge_live(
                     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(cur)? } catch {
                         std.sys.IoError { .. } => continue,
                     }
+                    // Record project-root status right from the in-memory dir listing (0 extra syscalls!).
+                    let _ = proj_root_memo.insert(cur.clone(), entries_have_project_indicator(entries.view_of()))
 
                     for e in entries {
                         if !(e.kind is .Dir) { continue }
@@ -445,12 +604,11 @@ pub fn scan_purge_live(
             },
         }
 
-        // Evaluate every discovered artifact using cached guard verdicts & cached sizes.
+        // Phase 1: Instant triage (cloud-sync, cached guards, project indicator, cached sizes)
+        // and queue uncached artifacts for parallel `git ls-files` + single-pass guard/measure!
         for j in 0..artifact_paths.len() {
             if prog.cancelled { break }
             let child: str = artifact_paths[j].clone()
-            prog.tick_active("Checking ${shorten_home(child, home)}...")
-            if prog.cancelled { break }
             if compiled_ignore_matches(ci, child) { continue }
             let cst_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(child)?) } catch {
                 std.sys.IoError { .. } => .None,
@@ -473,7 +631,7 @@ pub fn scan_purge_live(
             let ino_hi_v: u64 = st.inode_hi
             let child_mtime: i64 = st.modified.ns
 
-            // 1. Fast path for previously guarded artifacts (skips redundant `git ls-files` spawns!).
+            // Fast path for previously guarded artifacts (skips redundant `git ls-files` spawns!).
             if use_cache && child_mtime != 0 {
                 if cache_lookup_purge_guard(mut cache, child, child_mtime, now_secs) is .Some(cached_reason) {
                     guarded.push(PurgeGuardedItem {
@@ -485,7 +643,7 @@ pub fn scan_purge_live(
             }
 
             let parent_dir: str = path_dirname(child)
-            if !is_project_root(parent_dir) {
+            if !is_project_root_cached(parent_dir, mut proj_root_memo) {
                 let no_proj: str = "parent directory has no project indicator"
                 if use_cache && child_mtime != 0 {
                     cache_put_purge_guard(mut cache, child, child_mtime, no_proj, now_secs)
@@ -497,67 +655,165 @@ pub fn scan_purge_live(
                 continue
             }
 
-            // 2. Fast path for previously verified unguarded artifacts (`execute_purge` STILL
+            // Fast path for previously verified unguarded artifacts (`execute_purge` STILL
             // re-runs all live guards right before deleting!).
-            let cached_stats: Option<TreeStats> = if use_cache && child_mtime != 0 {
-                cache_lookup_dir(mut cache, child, child_mtime, now_secs, DIR_CACHE_TTL_PURGE_SECS)
-            } else {
-                .None
+            if use_cache && child_mtime != 0 {
+                if cache_lookup_dir(mut cache, child, child_mtime, now_secs, DIR_CACHE_TTL_PURGE_SECS) is .Some(hit) {
+                    let age_days: u64 = compute_age_days(now_ns, hit.newest_mtime_ns)
+                    let recent: bool = age_days < min_age_days
+                    let preselected: bool = !recent
+                    total_size = std.u64.saturating_add(total_size, hit.bytes)
+                    if preselected {
+                        selected_size = std.u64.saturating_add(selected_size, hit.bytes)
+                    }
+                    let art_lbl: str = "${path_basename(parent_dir)}/${path_basename(child)}"
+                    prog.record(1, hit.bytes, 1, true, "✓ ${art_lbl}  ${format_bytes(hit.bytes, prog.binary)}")
+                    candidates.push(PurgeCandidate {
+                        project_name: path_basename(parent_dir),
+                        project_dir: parent_dir,
+                        artifact_name: path_basename(child),
+                        path: child,
+                        size: hit.bytes,
+                        files: hit.files,
+                        age_days,
+                        recent,
+                        selected: preselected,
+                        cloud_synced: false,
+                        dev: dev_v,
+                        inode: ino_v,
+                        inode_hi: ino_hi_v,
+                    })
+                    continue
+                }
             }
-            let stats: TreeStats = match cached_stats {
-                .Some(hit) => hit,
-                .None => {
-                    if check_purge_artifact_guard(child) is .Some(guard_reason) {
+
+            let repo_root: str = ""
+            let rel_in_repo: str = ""
+            let needs_git: bool = false
+            if can_spawn_git {
+                if find_git_repo_root_cached(parent_dir, mut git_root_memo) is .Some(rr) {
+                    let rel: str = std.path.relative(rr, child)
+                    if rel.is_empty() || rel == "." {
+                        let rr_reason: str = "cannot verify git-tracked status at repo root"
                         if use_cache && child_mtime != 0 {
-                            cache_put_purge_guard(mut cache, child, child_mtime, guard_reason, now_secs)
+                            cache_put_purge_guard(mut cache, child, child_mtime, rr_reason, now_secs)
                         }
-                        guarded.push(PurgeGuardedItem {
-                            path: child,
-                            reason: guard_reason,
-                        })
+                        guarded.push(PurgeGuardedItem { path: child, reason: rr_reason })
                         continue
                     }
-                    let measured: TreeStats = measure_tree_cached(
-                        child,
-                        ignore_list,
-                        [],
-                        MeasureOpts {
-                            use_cache,
-                            now_secs,
-                            ttl_secs: DIR_CACHE_TTL_PURGE_SECS,
-                        },
-                        mut cache,
-                    )
-                    if use_cache && child_mtime != 0 {
-                        cache_put_dir(mut cache, child, child_mtime, measured, now_secs)
-                    }
-                    measured
-                },
+                    repo_root = rr
+                    rel_in_repo = rel
+                    needs_git = true
+                }
             }
-            let age_days: u64 = compute_age_days(now_ns, stats.newest_mtime_ns)
-            let recent: bool = age_days < min_age_days
-            let preselected: bool = !recent
-            total_size = std.u64.saturating_add(total_size, stats.bytes)
-            if preselected {
-                selected_size = std.u64.saturating_add(selected_size, stats.bytes)
-            }
-            let art_lbl: str = "${path_basename(parent_dir)}/${path_basename(child)}"
-            prog.record(1, stats.bytes, 1, cached_stats is .Some(_), "✓ ${art_lbl} · ${format_bytes(stats.bytes, prog.binary)}")
-            candidates.push(PurgeCandidate {
-                project_name: path_basename(parent_dir),
-                project_dir: parent_dir,
-                artifact_name: path_basename(child),
+            pending_evals.push(PendingPurgeEval {
                 path: child,
-                size: stats.bytes,
-                files: stats.files,
-                age_days,
-                recent,
-                selected: preselected,
-                cloud_synced: false,
+                parent_dir,
                 dev: dev_v,
                 inode: ino_v,
                 inode_hi: ino_hi_v,
+                mtime_ns: child_mtime,
+                repo_root,
+                rel_in_repo,
+                needs_git,
             })
+        }
+    }
+
+    // Phase 2: Run `git ls-files` in parallel waves of 8 for all pending repo artifacts!
+    let git_guard_reasons: Vec<str> = []
+    for _ in 0..pending_evals.len() { git_guard_reasons.push("") }
+    let git_indices: Vec<u64> = []
+    for idx in 0..pending_evals.len() {
+        if pending_evals[idx].needs_git { git_indices.push(idx) }
+    }
+    let gw_start: u64 = 0
+    while gw_start < git_indices.len() && !prog.cancelled {
+        let gw_end: u64 = if gw_start + 8 < git_indices.len() { gw_start + 8 } else { git_indices.len() }
+        let cmds: Vec<std.sys.Command> = []
+        for k in gw_start..gw_end {
+            let p_idx: u64 = git_indices[k]
+            cmds.push(build_git_ls_cmd(pending_evals[p_idx].repo_root, pending_evals[p_idx].rel_in_repo))
+        }
+        prog.tick_active("Checking git-tracked files (${gw_end}/${git_indices.len()})...")
+        if prog.cancelled { break }
+        let bout: Vec<std.sys.BytesOutput> = try { std.sys.run_capture_batch(cmds, 8)? } catch {
+            std.sys.IoError { .. } => [],
+        }
+        for j in 0..(gw_end - gw_start) {
+            let p_idx: u64 = git_indices[gw_start + j]
+            if j < bout.len() {
+                let b: std.sys.BytesOutput = bout[j]
+                if b.timed_out {
+                    git_guard_reasons[p_idx] = "git tracked-file check timed out (fail-closed)"
+                } else if b.status is .Code { code: 0u8 } {
+                    let s_out: str = std.text.from_utf8_lossy(b.stdout.view_of())
+                    if !s_out.trim().is_empty() {
+                        git_guard_reasons[p_idx] = "contains git-tracked files"
+                    }
+                } else {
+                    git_guard_reasons[p_idx] = "git tracked-file check failed (fail-closed)"
+                }
+            }
+        }
+        gw_start = gw_end
+    }
+
+    // Phase 3: Single-pass guard + measurement walk on every remaining uncached artifact!
+    for idx in 0..pending_evals.len() {
+        if prog.cancelled { break }
+        let p_path: str = pending_evals[idx].path.clone()
+        let p_parent: str = pending_evals[idx].parent_dir.clone()
+        let p_dev: u64 = pending_evals[idx].dev
+        let p_ino: u64 = pending_evals[idx].inode
+        let p_inohi: u64 = pending_evals[idx].inode_hi
+        let p_mt: i64 = pending_evals[idx].mtime_ns
+        if !git_guard_reasons[idx].is_empty() {
+            let reason: str = git_guard_reasons[idx].clone()
+            if use_cache && p_mt != 0 {
+                cache_put_purge_guard(mut cache, p_path, p_mt, reason, now_secs)
+            }
+            guarded.push(PurgeGuardedItem { path: p_path, reason })
+            continue
+        }
+        prog.tick_active("Scanning ${shorten_home(p_path, home)}")
+        if prog.cancelled { break }
+        match guard_and_measure_artifact(p_path, ci) {
+            .Guarded { reason } => {
+                if use_cache && p_mt != 0 {
+                    cache_put_purge_guard(mut cache, p_path, p_mt, reason, now_secs)
+                }
+                guarded.push(PurgeGuardedItem { path: p_path, reason })
+            },
+            .Safe { stats } => {
+                if use_cache && p_mt != 0 {
+                    cache_put_dir(mut cache, p_path, p_mt, stats, now_secs)
+                }
+                let age_days: u64 = compute_age_days(now_ns, stats.newest_mtime_ns)
+                let recent: bool = age_days < min_age_days
+                let preselected: bool = !recent
+                total_size = std.u64.saturating_add(total_size, stats.bytes)
+                if preselected {
+                    selected_size = std.u64.saturating_add(selected_size, stats.bytes)
+                }
+                let art_lbl: str = "${path_basename(p_parent)}/${path_basename(p_path)}"
+                prog.record(1, stats.bytes, 1, false, "✓ ${art_lbl}  ${format_bytes(stats.bytes, prog.binary)}")
+                candidates.push(PurgeCandidate {
+                    project_name: path_basename(p_parent),
+                    project_dir: p_parent,
+                    artifact_name: path_basename(p_path),
+                    path: p_path,
+                    size: stats.bytes,
+                    files: stats.files,
+                    age_days,
+                    recent,
+                    selected: preselected,
+                    cloud_synced: false,
+                    dev: p_dev,
+                    inode: p_ino,
+                    inode_hi: p_inohi,
+                })
+            },
         }
     }
 
@@ -617,6 +873,7 @@ pub fn execute_purge_live(
     prog.set_total(sel_n)
 
     for item in plan.candidates {
+        if prog.cancelled { break }
         if !item.selected {
             skipped_count += 1
             results.push(CleanExecItem {
@@ -629,7 +886,8 @@ pub fn execute_purge_live(
             })
             continue
         }
-        prog.tick_active("Purging ${item.project_name}/${item.artifact_name} (${format_bytes(item.size, prog.binary)})...")
+        prog.tick_active("Removing ${item.project_name}/${item.artifact_name} (${format_bytes(item.size, prog.binary)})")
+        if prog.cancelled { break }
         // Re-check cloud sync and artifact guards at execution time (cannot be bypassed!).
         let resolved_now: str = (try std.sys.Fs.resolve(item.path)).ok() ?? item.path.clone()
         if is_cloud_synced_path(item.path, home) || is_cloud_synced_path(resolved_now, home) {
@@ -695,7 +953,7 @@ pub fn execute_purge_live(
                 logger.record(o.action, o.path, o.bytes_freed, o.dest, "purge")
                 removed_count += 1
                 total_bytes_freed = std.u64.saturating_add(total_bytes_freed, o.bytes_freed)
-                prog.record(1, o.bytes_freed, 1, false, "✓ ${item.project_name}/${item.artifact_name} · ${format_bytes(o.bytes_freed, prog.binary)}")
+                prog.record(1, o.bytes_freed, 1, false, "✓ ${item.project_name}/${item.artifact_name}  ${format_bytes(o.bytes_freed, prog.binary)}")
                 results.push(CleanExecItem {
                     category: "Purge",
                     label: "${item.project_name}/${item.artifact_name}",
@@ -707,7 +965,7 @@ pub fn execute_purge_live(
             .Err(err_msg) => {
                 logger.record("FAILED", item.path, 0, "", err_msg)
                 failed_count += 1
-                prog.record(1, 0, 0, false, "✗ ${item.project_name}/${item.artifact_name} · ${err_msg}")
+                prog.record(1, 0, 0, false, "✗ ${item.project_name}/${item.artifact_name}  ${err_msg}")
                 results.push(CleanExecItem {
                     category: "Purge",
                     label: "${item.project_name}/${item.artifact_name}",
@@ -731,8 +989,15 @@ pub fn execute_purge_live(
 }
 
 pub fn render_purge_plan(plan: PurgePlan, home: str, opts: RenderOpts) -> str {
+    render_purge_plan_width(plan, home, opts, 80)
+}
+
+/// Renders a responsive purge artifact plan sized cleanly to `w` terminal columns.
+pub fn render_purge_plan_width(plan: PurgePlan, home: str, opts: RenderOpts, w: u64) -> str {
     let binary: bool = opts.binary
     let color: bool = opts.color
+    let eff_w: u64 = if w < 36 { 36 } else { w }
+    let compact: bool = eff_w < 68
     let out: str = ""
     out.push(bold(color, "Purge Project Artifacts\n"))
     out.push("Found ${bold(color, format_bytes(plan.total_size, binary))} across ${plan.candidates.len()} artifacts ")
@@ -746,12 +1011,19 @@ pub fn render_purge_plan(plan: PurgePlan, home: str, opts: RenderOpts) -> str {
         let num: str = pad_left("${i + 1}.", 3)
         let mark: str = if c.selected { green(color, "☑") } else { dim(color, "☐") }
         let sz: str = pad_left(format_bytes(c.size, binary), 10)
-        let proj: str = pad_right(sanitize_terminal_text(shorten_home(c.project_dir, home)), 30)
-        let art: str = pad_right(sanitize_terminal_text(c.artifact_name), 14)
         let age_label: str = format_age_secs(c.age_days * 86400)
         let tag: str = if c.recent { yellow(color, "recent (${age_label})") }
             else { dim(color, age_label) }
-        out.push("  ${dim(color, num)} ${mark} ${proj} ${bold(color, sz)}  ${cyan(color, art)}  ${tag}\n")
+        if compact {
+            let lbl_max: u64 = if eff_w > 22 { eff_w - 20 } else { 14 }
+            let lbl: str = pad_right(truncate_visible(sanitize_terminal_text("${c.project_name}/${c.artifact_name}"), lbl_max), lbl_max)
+            out.push(" ${dim(color, num)} ${mark} ${lbl} ${bold(color, sz)}\n")
+        } else {
+            let proj_w: u64 = if eff_w > 64 { eff_w - 46 } else { 24 }
+            let proj: str = pad_right(truncate_middle_path(shorten_home(c.project_dir, home), proj_w), proj_w)
+            let art: str = pad_right(truncate_visible(sanitize_terminal_text(c.artifact_name), 14), 14)
+            out.push("  ${dim(color, num)} ${mark} ${proj} ${bold(color, sz)}  ${cyan(color, art)}  ${tag}\n")
+        }
     }
     if !plan.guarded.is_empty() {
         out.push("\n${dim(color, "  Protected by safety guards: ${plan.guarded.len()} item(s)")}\n")

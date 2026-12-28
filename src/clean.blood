@@ -197,7 +197,7 @@ priv fn scan_clean(
     filter: CleanCategory,
     ignore_list: [str],
     include_all_os: bool,
-) -> CleanPlan needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
+) -> CleanPlan needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Process } {
     let dummy_cache: ScanCache = ScanCache { cache_dir: "", data: PersistedScanCache {} }
     scan_clean_cached(home, filter, ignore_list, include_all_os, .Disabled, mut dummy_cache)
 }
@@ -210,12 +210,25 @@ priv fn scan_clean_cached(
     include_all_os: bool,
     policy: CachePolicy,
     mut cache: ScanCache,
-) -> CleanPlan needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
+) -> CleanPlan needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Process } {
     let prog: LiveProgress = LiveProgress.silent()
     scan_clean_live(home, filter, ignore_list, include_all_os, policy, mut cache, mut prog)
 }
 
-/// Live-streaming cache-accelerated clean scanner with real-time HUD updates and `Esc` cancel!
+priv struct PendingCleanDu {
+    category: str,
+    label: str,
+    path: str,
+    selected: bool,
+    contents_only: bool,
+    dev: u64,
+    inode: u64,
+    inode_hi: u64,
+    mtime_ns: i64,
+}
+
+/// Live-streaming cache-accelerated clean scanner with real-time HUD updates, single-canonical
+/// `$HOME` resolution, parallel `du` sizing waves for uncached unfiltered targets, and `Esc` cancel!
 pub fn scan_clean_live(
     home: str,
     filter: CleanCategory,
@@ -224,7 +237,7 @@ pub fn scan_clean_live(
     policy: CachePolicy,
     mut cache: ScanCache,
     mut prog: LiveProgress,
-) -> CleanPlan needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
+) -> CleanPlan needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll, std.sys.Process } {
     let (use_cache, now_secs): (bool, u64) = match policy {
         .Enabled { now_secs: ns } => (true, ns),
         .Disabled => (false, 0),
@@ -233,19 +246,22 @@ pub fn scan_clean_live(
     let is_mac: bool = std.os.target() is .MacOs
 
     let eff_ignore: Vec<str> = bowie.safety.expand_canonical_whitelist(ignore_list)
-    // Collect every applicable target path (both lexical and canonicalized for macOS /tmp -> /private/tmp)
-    // so parent containers exclude child specs cleanly!
+    let eff_ci: CompiledIgnore = compile_ignore(eff_ignore.view_of(), [])
+    // Resolve canonical `$HOME` ONCE instead of calling `Fs.resolve` 120+ times across every spec!
+    let home_norm: str = bowie.safety.normalize_lexical_path(home)
+    let home_canon: str = bowie.safety.canonicalize_existing_prefix(home_norm)
+    let home_diff: bool = home_canon != home_norm
+
     let all_target_paths: Vec<str> = []
     for spec in specs {
         if !include_all_os {
             if spec.macos_only && !is_mac { continue }
             if spec.linux_only && is_mac { continue }
         }
-        let tp: str = bowie.safety.normalize_lexical_path(std.path.join(home, spec.rel_path))
-        let tp_canon: str = bowie.safety.canonicalize_existing_prefix(tp)
-        let tp_diff: bool = tp_canon != tp
-        all_target_paths.push(tp)
-        if tp_diff { all_target_paths.push(tp_canon) }
+        all_target_paths.push(bowie.safety.normalize_lexical_path(std.path.join(home_norm, spec.rel_path)))
+        if home_diff {
+            all_target_paths.push(bowie.safety.normalize_lexical_path(std.path.join(home_canon, spec.rel_path)))
+        }
     }
     // Always protect JetBrains, CloudKit, Google parent dir, Poetry virtualenvs, and bowie's own scan cache!
     let static_ex: [str; 6] = [
@@ -257,11 +273,10 @@ pub fn scan_clean_live(
         ".cache/pypoetry/virtualenvs",
     ]
     for i in 0..static_ex.len() {
-        let sp: str = bowie.safety.normalize_lexical_path(std.path.join(home, static_ex[i]))
-        let sp_canon: str = bowie.safety.canonicalize_existing_prefix(sp)
-        let sp_diff: bool = sp_canon != sp
-        all_target_paths.push(sp)
-        if sp_diff { all_target_paths.push(sp_canon) }
+        all_target_paths.push(bowie.safety.normalize_lexical_path(std.path.join(home_norm, static_ex[i])))
+        if home_diff {
+            all_target_paths.push(bowie.safety.normalize_lexical_path(std.path.join(home_canon, static_ex[i])))
+        }
     }
 
     let candidates: Vec<CleanCandidate> = []
@@ -280,6 +295,9 @@ pub fn scan_clean_live(
     }
     prog.set_total(total_specs)
 
+    let can_parallel_du: bool = std.sys.allows_native_spawn() && !include_all_os
+    let du_queue: Vec<PendingCleanDu> = []
+
     for spec in specs {
         if prog.cancelled { break }
         if !category_matches(filter, spec.category) { continue }
@@ -289,7 +307,7 @@ pub fn scan_clean_live(
         }
         prog.tick_active("Checking ${spec.label}...")
         if prog.cancelled { break }
-        let full_path: str = bowie.safety.normalize_lexical_path(std.path.join(home, spec.rel_path))
+        let full_path: str = bowie.safety.normalize_lexical_path(std.path.join(home_norm, spec.rel_path))
         let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(full_path)?) } catch {
             std.sys.IoError { .. } => .None,
         }
@@ -304,7 +322,7 @@ pub fn scan_clean_live(
             prog.record(1, 0, 0, false, "· ${spec.label} (skipped symlink)")
             continue
         }
-        if is_ignored(full_path, eff_ignore.view_of()) {
+        if compiled_ignore_matches(eff_ci, full_path) {
             skipped_whitelisted.push(full_path)
             prog.record(1, 0, 0, false, "· ${spec.label} (ignored)")
             continue
@@ -316,6 +334,53 @@ pub fn scan_clean_live(
             []
         }
         let skip_bundles: bool = spec.rel_path == "Library/Caches"
+        let sel: bool = if (filter is .Trash) && (spec.category is .Trash) { true } else { spec.default_selected }
+
+        // Fast path 1: instant mtime-validated ScanCache hit!
+        if use_cache && (st.kind is .Dir) {
+            if cache_lookup_dir(mut cache, full_path, st.modified.ns, now_secs, DIR_CACHE_TTL_CLEAN_SECS) is .Some(hit) {
+                if hit.bytes == 0 && hit.files == 0 {
+                    prog.record(1, 0, 0, true, "")
+                    continue
+                }
+                total_size = std.u64.saturating_add(total_size, hit.bytes)
+                total_items = std.u64.saturating_add(total_items, hit.files)
+                prog.record(1, hit.bytes, 1, true, "✓ ${spec.label}  ${format_bytes(hit.bytes, prog.binary)}")
+                candidates.push(CleanCandidate {
+                    category: spec.category.label(),
+                    label: spec.label.clone(),
+                    path: full_path,
+                    size: hit.bytes,
+                    items: hit.files,
+                    selected: sel,
+                    delete_contents_only: spec.contents_only,
+                    dev: st.dev,
+                    inode: st.inode,
+                    inode_hi: st.inode_hi,
+                })
+                continue
+            }
+        }
+
+        // Fast path 2: queue unfiltered uncached directories for parallel `du -skPx` waves of 8!
+        if can_parallel_du && (st.kind is .Dir) && extra_ex.is_empty() && !skip_bundles {
+            let narrowed: CompiledIgnore = narrow_compiled_ignore(eff_ci, full_path)
+            if narrowed.empty {
+                du_queue.push(PendingCleanDu {
+                    category: spec.category.label(),
+                    label: spec.label.clone(),
+                    path: full_path,
+                    selected: sel,
+                    contents_only: spec.contents_only,
+                    dev: st.dev,
+                    inode: st.inode,
+                    inode_hi: st.inode_hi,
+                    mtime_ns: st.modified.ns,
+                })
+                continue
+            }
+        }
+
         let hits_before: u64 = cache.hits
         let stats: TreeStats = measure_tree_cached(
             full_path,
@@ -335,11 +400,9 @@ pub fn scan_clean_live(
             continue
         }
 
-        let sel: bool = if (filter is .Trash) && (spec.category is .Trash) { true } else { spec.default_selected }
         total_size = std.u64.saturating_add(total_size, stats.bytes)
         total_items = std.u64.saturating_add(total_items, stats.files)
-        let tag_src: str = if was_cached { "cached" } else { "scanned" }
-        prog.record(1, stats.bytes, 1, was_cached, "✓ ${spec.label} · ${format_bytes(stats.bytes, prog.binary)} (${tag_src})")
+        prog.record(1, stats.bytes, 1, was_cached, "✓ ${spec.label}  ${format_bytes(stats.bytes, prog.binary)}")
         candidates.push(CleanCandidate {
             category: spec.category.label(),
             label: spec.label.clone(),
@@ -354,6 +417,102 @@ pub fn scan_clean_live(
         })
     }
 
+    // Measure queued unfiltered cache directories in parallel waves of 8!
+    let w_start: u64 = 0
+    while w_start < du_queue.len() && !prog.cancelled {
+        let w_end: u64 = if w_start + 8 < du_queue.len() { w_start + 8 } else { du_queue.len() }
+        let w_cmds: Vec<std.sys.Command> = []
+        let preview: str = ""
+        for k in w_start..w_end {
+            w_cmds.push(build_du_cmd_timeout(du_queue[k].path, 6_000_000_000u64))
+            if preview.is_empty() { preview = du_queue[k].label.clone() }
+            else if k < w_start + 2 { preview.push(", ${du_queue[k].label}") }
+        }
+        if w_end - w_start > 2 { preview.push(" +${w_end - w_start - 2}") }
+        prog.tick_active("Sizing ${preview}...")
+        if prog.cancelled { break }
+        let bout: Vec<std.sys.BytesOutput> = try { std.sys.run_capture_batch(w_cmds, 8)? } catch {
+            std.sys.IoError { .. } => [],
+        }
+        for j in 0..(w_end - w_start) {
+            let qi: u64 = w_start + j
+            let q_cat: str = du_queue[qi].category.clone()
+            let q_lbl: str = du_queue[qi].label.clone()
+            let q_path: str = du_queue[qi].path.clone()
+            let q_sel: bool = du_queue[qi].selected
+            let q_co: bool = du_queue[qi].contents_only
+            let q_dev: u64 = du_queue[qi].dev
+            let q_ino: u64 = du_queue[qi].inode
+            let q_inohi: u64 = du_queue[qi].inode_hi
+            let q_mt: i64 = du_queue[qi].mtime_ns
+            let bytes: u64 = 0
+            let files: u64 = 0
+            let status: ScanStatus = .Complete
+            let got_du: bool = false
+            if j < bout.len() {
+                let b: std.sys.BytesOutput = bout[j]
+                let s_out: str = std.text.from_utf8_lossy(b.stdout.view_of())
+                if parse_du_kb(s_out) is .Some(kb) {
+                    bytes = std.u64.saturating_mul(kb, 1024)
+                    let exit_ok: bool = b.status is .Code { code: 0u8 }
+                    status = if b.timed_out || !exit_ok { .Partial } else { .Complete }
+                    got_du = true
+                }
+            }
+            if !got_du {
+                let ts: TreeStats = measure_tree_cached(
+                    q_path,
+                    eff_ignore.view_of(),
+                    [],
+                    MeasureOpts { use_cache, now_secs, ttl_secs: DIR_CACHE_TTL_CLEAN_SECS },
+                    mut cache,
+                )
+                bytes = ts.bytes
+                files = ts.files
+                status = ts.status
+            } else {
+                // Skip empty directories (`du -sk` reports 0 or 4 KB for an empty dir with 0 entries).
+                let has_entries: bool = match (try std.sys.Fs.list(q_path)).ok() {
+                    .Some(ents) => !ents.is_empty(),
+                    .None => false,
+                }
+                if !has_entries {
+                    bytes = 0
+                }
+                if use_cache {
+                    cache_put_dir(mut cache, q_path, q_mt, TreeStats {
+                        bytes,
+                        files: 0,
+                        dirs: 1,
+                        newest_mtime_ns: q_mt,
+                        status,
+                        errors: if status is .Complete { 0 } else { 1 },
+                    }, now_secs)
+                }
+            }
+            if bytes == 0 && files == 0 {
+                prog.record(1, 0, 0, false, "")
+                continue
+            }
+            total_size = std.u64.saturating_add(total_size, bytes)
+            total_items = std.u64.saturating_add(total_items, files)
+            prog.record(1, bytes, 1, false, "✓ ${q_lbl}  ${format_bytes(bytes, prog.binary)}")
+            candidates.push(CleanCandidate {
+                category: q_cat,
+                label: q_lbl,
+                path: q_path,
+                size: bytes,
+                items: files,
+                selected: q_sel,
+                delete_contents_only: q_co,
+                dev: q_dev,
+                inode: q_ino,
+                inode_hi: q_inohi,
+            })
+        }
+        w_start = w_end
+    }
+
     candidates.sort_by { a, b => b.size.cmp(a.size) }
 
     CleanPlan {
@@ -366,16 +525,20 @@ pub fn scan_clean_live(
 }
 
 /// Removes only safe children of a validated container directory, skipping protected bundles,
-/// descendant dedicated specs, and ignored paths, and reporting ALL failures accurately.
+/// descendant dedicated specs, and ignored paths, streaming live per-child progress to `prog`
+/// without a redundant pre-walk (measures in-flight during preflight when needed), and honoring
+/// `Esc` cancellation cleanly between children so huge caches NEVER freeze the UI!
 priv fn clean_directory_contents(
     container: bowie.safety.ValidatedContainer,
+    container_label: str,
     ignore_list: [str],
     extra_excludes: [str],
     mode: bowie.safety.DeleteMode,
     trash_dir: str,
     stamp_secs: u64,
     mut logger: OpLogger,
-) -> (u64, u64, u64, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process } {
+    mut prog: LiveProgress,
+) -> (u64, u64, u64, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Tty, std.sys.Process, std.sys.Poll } {
     let dir_path: str = container.resolved()
     let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir_path)? } catch {
         std.sys.IoError { kind, .. } => if kind is .NotFound {
@@ -388,27 +551,26 @@ priv fn clean_directory_contents(
     let removed: u64 = 0
     let skipped: u64 = 0
     let failed: u64 = 0
-    for e in entries {
-        let child: str = std.path.join(dir_path, e.name)
-        if !extra_excludes.is_empty() && is_ignored(child, extra_excludes) {
+    let total_e: u64 = entries.len()
+    let ex_ci: CompiledIgnore = compile_ignore(extra_excludes, [])
+    for idx in 0..total_e {
+        if prog.cancelled { break }
+        let ename: str = entries[idx].name.clone()
+        let child: str = std.path.join(dir_path, ename)
+        if !ex_ci.empty && compiled_ignore_matches(ex_ci, child) {
             skipped += 1
             continue
         }
-        if bowie.safety.is_data_protected_bundle(e.name) {
+        if bowie.safety.is_data_protected_bundle(ename) {
             skipped += 1
             if !(mode is .DryRun) {
                 logger.record("SKIPPED", child, 0, "", "protected_app_data: protected app bundle")
             }
             continue
         }
-        let cst_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(child)?) } catch {
-            std.sys.IoError { .. } => .None,
-        }
-        let child_fid: Option<std.sys.FileId> = match cst_opt {
-            .Some(st) => std.sys.Stat.file_id(st),
-            .None => .None,
-        }
-        let child_stats: TreeStats = measure_tree(child, ignore_list, 0)
+        prog.tick_active("${container_label} (${idx + 1}/${total_e}): ${ename}")
+        if prog.cancelled { break }
+        // Validate BEFORE touching disk so protected/whitelisted subtrees are skipped in O(1)!
         let validated: bowie.safety.ValidatedPath = try {
             bowie.safety.validate_path(child, ignore_list)?
         } catch {
@@ -420,8 +582,22 @@ priv fn clean_directory_contents(
                 continue
             },
         }
+        let cst_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(child)?) } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let child_fid: Option<std.sys.FileId> = match cst_opt {
+            .Some(st) => std.sys.Stat.file_id(st),
+            .None => .None,
+        }
+        // In DryRun, measure size explicitly; in real execution pass 0 so `execute_delete`'s
+        // preflight measures bytes in ONE pass instead of walking the entire subtree twice!
+        let est_bytes: u64 = if mode is .DryRun {
+            measure_tree(child, ignore_list, 0).bytes
+        } else {
+            0
+        }
         let outcome_res: Result<bowie.safety.DeleteOutcome, str> = try {
-            .Ok(bowie.safety.execute_delete(validated, mode, trash_dir, ignore_list, child_fid, child_stats.bytes, stamp_secs)?)
+            .Ok(bowie.safety.execute_delete(validated, mode, trash_dir, ignore_list, child_fid, est_bytes, stamp_secs)?)
         } catch {
             std.sys.IoError { kind, .. } => if kind is .NotFound {
                 skipped += 1
@@ -438,6 +614,12 @@ priv fn clean_directory_contents(
                 }
                 freed = std.u64.saturating_add(freed, o.bytes_freed)
                 removed += 1
+                let feed_s: str = if o.bytes_freed >= 1_000_000 {
+                    "✓ ${ename}  ${format_bytes(o.bytes_freed, prog.binary)}"
+                } else {
+                    ""
+                }
+                prog.record(0, o.bytes_freed, 1, false, feed_s)
             },
             .Err(err_msg) => {
                 logger.record("FAILED", child, 0, "", err_msg)
@@ -511,6 +693,7 @@ pub fn execute_clean_live(
     prog.set_total(sel_total)
 
     for item in plan.candidates {
+        if prog.cancelled { break }
         if !item.selected {
             skipped_count += 1
             results.push(CleanExecItem {
@@ -523,7 +706,8 @@ pub fn execute_clean_live(
             })
             continue
         }
-        prog.tick_active("Clearing ${item.label} (${format_bytes(item.size, prog.binary)})...")
+        prog.tick_active("Clearing ${item.label} (${format_bytes(item.size, prog.binary)})")
+        if prog.cancelled { break }
 
         if item.delete_contents_only {
             let container: bowie.safety.ValidatedContainer = try {
@@ -551,12 +735,14 @@ pub fn execute_clean_live(
             }
             let (freed, rem, _skip_n, fail_n) = clean_directory_contents(
                 container,
+                item.label,
                 eff_ignore.view_of(),
                 extra_ex.view_of(),
                 mode,
                 trash_dir,
                 stamp_secs,
                 mut logger,
+                mut prog,
             )
             total_bytes_freed = std.u64.saturating_add(total_bytes_freed, freed)
             failed_count = std.u64.saturating_add(failed_count, fail_n)
@@ -566,7 +752,7 @@ pub fn execute_clean_live(
             if rem > 0 {
                 removed_count = std.u64.saturating_add(removed_count, rem)
                 let note: str = if fail_n > 0 { "${fail_n} child(ren) failed" } else { "" }
-                prog.record(1, freed, 1, false, "✓ ${item.label} · ${format_bytes(freed, prog.binary)} cleared")
+                prog.record(1, 0, 0, false, "✓ ${item.label}  ${format_bytes(freed, prog.binary)}")
                 results.push(CleanExecItem {
                     category: item.category.clone(),
                     label: item.label.clone(),
@@ -576,7 +762,7 @@ pub fn execute_clean_live(
                     reason: note,
                 })
             } else if fail_n > 0 {
-                prog.record(1, 0, 0, false, "✗ ${item.label} · permission or I/O error")
+                prog.record(1, 0, 0, false, "✗ ${item.label}  permission or I/O error")
                 results.push(CleanExecItem {
                     category: item.category.clone(),
                     label: item.label.clone(),
@@ -587,7 +773,7 @@ pub fn execute_clean_live(
                 })
             } else {
                 skipped_count += 1
-                prog.record(1, 0, 0, false, "· ${item.label} · nothing removable")
+                prog.record(1, 0, 0, false, "")
                 results.push(CleanExecItem {
                     category: item.category.clone(),
                     label: item.label.clone(),
@@ -645,7 +831,7 @@ pub fn execute_clean_live(
                     logger.record(o.action, o.path, o.bytes_freed, o.dest, "clean")
                     removed_count += 1
                     total_bytes_freed = std.u64.saturating_add(total_bytes_freed, o.bytes_freed)
-                    prog.record(1, o.bytes_freed, 1, false, "✓ ${item.label} · ${format_bytes(o.bytes_freed, prog.binary)} ${o.action}")
+                    prog.record(1, o.bytes_freed, 1, false, "✓ ${item.label}  ${format_bytes(o.bytes_freed, prog.binary)}")
                     results.push(CleanExecItem {
                         category: item.category.clone(),
                         label: item.label.clone(),
@@ -682,11 +868,19 @@ pub fn execute_clean_live(
 
 /// Renders a numbered clean plan for terminal review.
 pub fn render_clean_plan(plan: CleanPlan, home: str, opts: RenderOpts) -> str {
+    render_clean_plan_width(plan, home, opts, 80)
+}
+
+/// Renders a responsive clean plan sized cleanly to `w` terminal columns.
+pub fn render_clean_plan_width(plan: CleanPlan, home: str, opts: RenderOpts, w: u64) -> str {
     let binary: bool = opts.binary
     let color: bool = opts.color
+    let eff_w: u64 = if w < 36 { 36 } else { w }
+    let compact: bool = eff_w < 64
     let out: str = ""
+    let items_tail: str = if plan.total_items > 0 { " (${plan.total_items} files)" } else { "" }
     out.push(bold(color, "Clean Scan (${plan.category_filter})\n"))
-    out.push("Found ${bold(color, format_bytes(plan.total_size, binary))} across ${plan.candidates.len()} targets (${plan.total_items} files)\n\n")
+    out.push("Found ${bold(color, format_bytes(plan.total_size, binary))} across ${plan.candidates.len()} targets${items_tail}\n\n")
     if plan.candidates.is_empty() {
         out.push(green(color, "  ✓ Nothing to clean — system is already tidy.\n"))
         return out
@@ -696,9 +890,17 @@ pub fn render_clean_plan(plan: CleanPlan, home: str, opts: RenderOpts) -> str {
         let num: str = pad_left("${i + 1}.", 3)
         let mark: str = if c.selected { green(color, "☑") } else { dim(color, "☐") }
         let sz: str = pad_left(format_bytes(c.size, binary), 10)
-        let cat: str = pad_right(c.category, 12)
-        let p: str = sanitize_terminal_text(shorten_home(c.path, home))
-        out.push("  ${dim(color, num)} ${mark} ${cyan(color, cat)} ${bold(color, sz)}  ${sanitize_terminal_text(c.label)}  ${dim(color, p)}\n")
+        if compact {
+            let lbl_max: u64 = if eff_w > 20 { eff_w - 19 } else { 14 }
+            let lbl: str = pad_right(truncate_visible(sanitize_terminal_text(c.label), lbl_max), lbl_max)
+            out.push(" ${dim(color, num)} ${mark} ${lbl} ${bold(color, sz)}\n")
+        } else {
+            let cat: str = pad_right(c.category, 12)
+            let rem_w: u64 = if eff_w > 34 { eff_w - 33 } else { 20 }
+            let p: str = truncate_middle_path(shorten_home(c.path, home), if rem_w > 26 { rem_w - 24 } else { 12 })
+            let lbl: str = truncate_visible(sanitize_terminal_text(c.label), 24)
+            out.push("  ${dim(color, num)} ${mark} ${cyan(color, cat)} ${bold(color, sz)}  ${lbl}  ${dim(color, p)}\n")
+        }
     }
     if !plan.skipped_whitelisted.is_empty() {
         out.push("\n${dim(color, "  Protected by ignore list / symlink guard: ${plan.skipped_whitelisted.len()} path(s)")}\n")
@@ -723,9 +925,9 @@ pub fn render_clean_report(rep: CleanReport, opts: RenderOpts) -> str {
     }
     out.push("\n")
     let verb: str = if rep.dry_run { "Would reclaim" } else { "Reclaimed" }
-    out.push("${verb}: ${bold(color, green(color, format_bytes(rep.total_bytes_freed, binary)))} · ${rep.removed_count} items")
-    if rep.skipped_count > 0 { out.push(" · ${rep.skipped_count} skipped") }
-    if rep.failed_count > 0 { out.push(" · ${red(color, "${rep.failed_count} failed")}") }
-    out.push("\n")
+    out.push("${verb}: ${bold(color, green(color, format_bytes(rep.total_bytes_freed, binary)))} (${rep.removed_count} items")
+    if rep.skipped_count > 0 { out.push(", ${rep.skipped_count} skipped") }
+    if rep.failed_count > 0 { out.push(", ${red(color, "${rep.failed_count} failed")}") }
+    out.push(")\n")
     out
 }

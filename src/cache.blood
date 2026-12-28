@@ -131,8 +131,26 @@ pub fn load_scan_cache(cache_dir: str) -> ScanCache needs { std.sys.Fs } {
 }
 
 /// Persists `ScanCache` to disk with `0600` permissions if modified (best-effort, never blocks CLI).
-pub fn save_scan_cache(mut cache: ScanCache) needs { std.sys.Fs } {
+/// Automatically prunes entries older than `APP_CACHE_TTL_SECS` when large so cache stays fast.
+pub fn save_scan_cache(mut cache: ScanCache) needs { std.sys.Fs, std.sys.Clock } {
     if !cache.dirty || cache.cache_dir.is_empty() { return }
+    if cache.data.dirs.len() > 2000 {
+        let now_s: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+        let keys: [str] = cache.data.dirs.keys_view()
+        let drop_k: Vec<str> = []
+        for i in 0..keys.len() {
+            let k: str = keys[i].clone()
+            if cache.data.dirs.get_view(k) is .Some(e) {
+                let age: u64 = if now_s >= e.cached_at_secs { now_s - e.cached_at_secs } else { 0 }
+                if age > DIR_CACHE_TTL_ANALYZE_SECS {
+                    drop_k.push(k)
+                }
+            }
+        }
+        for k in drop_k {
+            let _ = cache.data.dirs.remove(k)
+        }
+    }
     let p: str = scan_cache_file_path(cache.cache_dir)
     let raw: str = std.json.encode<PersistedScanCache>(cache.data)
     let ok: bool = try {
@@ -159,6 +177,10 @@ pub fn cache_lookup_dir(
     now_secs: u64,
     ttl_secs: u64,
 ) -> Option<TreeStats> {
+    if cache.data.dirs.len() == 0 {
+        cache.misses = std.u64.saturating_add(cache.misses, 1)
+        return .None
+    }
     let key: str = bowie.safety.normalize_lexical_path(path)
     match cache.data.dirs.get_view(key) {
         .Some(e) => {
@@ -243,15 +265,19 @@ pub fn cache_put_app(mut cache: ScanCache, app_path: str, entry: AppCacheEntry) 
 }
 
 /// Looks up cached Mach-O universal binary inspection validated against executable mtime & byte length.
+/// Keyed by `bin_path` so multi-binary `.app` bundles never overwrite each other in cache.
 pub fn cache_lookup_slim(
     mut cache: ScanCache,
-    app_path: str,
     bin_path: str,
     bin_mtime_ns: i64,
     bin_len: u64,
     now_secs: u64,
 ) -> Option<SlimCacheEntry> {
-    let key: str = bowie.safety.normalize_lexical_path(app_path)
+    if cache.data.slim.len() == 0 {
+        cache.misses = std.u64.saturating_add(cache.misses, 1)
+        return .None
+    }
+    let key: str = bowie.safety.normalize_lexical_path(bin_path)
     match cache.data.slim.get_view(key) {
         .Some(e) => {
             let age: u64 = if now_secs >= e.cached_at_secs { now_secs - e.cached_at_secs } else { 0 }
@@ -269,9 +295,9 @@ pub fn cache_lookup_slim(
     }
 }
 
-/// Stores a Mach-O universal binary inspection result into `ScanCache`.
-pub fn cache_put_slim(mut cache: ScanCache, app_path: str, entry: SlimCacheEntry) {
-    let key: str = bowie.safety.normalize_lexical_path(app_path)
+/// Stores a Mach-O universal binary inspection result into `ScanCache` keyed by `bin_path`.
+pub fn cache_put_slim(mut cache: ScanCache, bin_path: str, entry: SlimCacheEntry) {
+    let key: str = bowie.safety.normalize_lexical_path(bin_path)
     let _ = cache.data.slim.insert(key, entry.clone())
     cache.dirty = true
 }
@@ -490,10 +516,25 @@ pub struct SessionCache {
     pub installed_apps: Option<Vec<InstalledApp>> = .None,
     pub slim_report: Option<SlimReport> = .None,
     pub analyze_reports: Map<str, AnalyzeReport> = Map.new(),
+    pub free_disk_bytes: Option<u64> = .None,
+    pub free_disk_at_ns: u64 = 0,
     pub actions_completed: u64 = 0,
     pub session_bytes_freed: u64 = 0,
     pub session_items_affected: u64 = 0,
     pub last_activity: str = "",
+}
+
+/// Returns cached free disk bytes (15-second TTL) so Home and Analyze Picker never
+/// repeatedly spawn `df` when gliding between screens.
+pub fn session_free_disk_bytes(mut sess: SessionCache) -> Option<u64> needs { std.sys.Clock, std.sys.Process } {
+    let now: u64 = std.sys.Clock.now()
+    if sess.free_disk_bytes is .Some(fb) && sess.free_disk_at_ns > 0 && now >= sess.free_disk_at_ns && (now - sess.free_disk_at_ns) < 15_000_000_000u64 {
+        return .Some(fb)
+    }
+    let fresh: Option<u64> = quick_free_disk_bytes()
+    sess.free_disk_bytes = fresh
+    sess.free_disk_at_ns = now
+    fresh
 }
 
 /// Records a completed user action onto the live Home session strip.
@@ -507,6 +548,7 @@ pub fn session_record_activity(
     sess.session_bytes_freed = std.u64.saturating_add(sess.session_bytes_freed, bytes_freed)
     sess.session_items_affected = std.u64.saturating_add(sess.session_items_affected, items_affected)
     sess.last_activity = summary.clone()
+    sess.free_disk_at_ns = 0
 }
 
 /// Invalidates in-session plans & memoized analyze reports affected by a mutation at `path`.
@@ -516,6 +558,7 @@ pub fn session_invalidate_path(mut sess: SessionCache, path: str) {
     sess.purge_plan = .None
     sess.installed_apps = .None
     sess.slim_report = .None
+    sess.free_disk_at_ns = 0
     let norm: str = bowie.safety.normalize_lexical_path(path)
     let low: str = ascii_lower(norm)
     let prefix: str = if low == "/" { "/" } else { "${low}/" }

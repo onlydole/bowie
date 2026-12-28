@@ -179,8 +179,9 @@ pub fn scan_slim_live(
                 .Some(bst) => (bst.modified.ns, bst.len),
                 .None => (0, 0),
             }
+            if blen < 4096 { continue }
             if use_cache && bmtime != 0 {
-                if cache_lookup_slim(mut cache, app.path, bin_path, bmtime, blen, now_secs) is .Some(ce) {
+                if cache_lookup_slim(mut cache, bin_path, bmtime, blen, now_secs) is .Some(ce) {
                     app_hit_cache = true
                     if ce.is_universal && ce.x86_64_bytes > 0 {
                         total = std.u64.saturating_add(total, ce.x86_64_bytes)
@@ -199,7 +200,7 @@ pub fn scan_slim_live(
             }
             let info: FatSliceInfo = inspect_binary_fat_header(bin_path)
             if use_cache && bmtime != 0 {
-                cache_put_slim(mut cache, app.path, SlimCacheEntry {
+                cache_put_slim(mut cache, bin_path, SlimCacheEntry {
                     bin_path: bin_path.clone(),
                     bin_mtime_ns: bmtime,
                     bin_len: blen,
@@ -225,7 +226,7 @@ pub fn scan_slim_live(
             }
         }
         let feed: str = if app_x86 > 0 {
-            "✓ ${app.name} · ${format_bytes(app_x86, prog.binary)} Intel slice"
+            "✓ ${app.name}  ${format_bytes(app_x86, prog.binary)} Intel slice"
         } else {
             ""
         }
@@ -240,8 +241,15 @@ pub fn scan_slim_live(
 }
 
 pub fn render_slim_report(rep: SlimReport, opts: RenderOpts) -> str {
+    render_slim_report_width(rep, opts, 80)
+}
+
+/// Renders a responsive universal binary inspection report adapted to `w` columns.
+pub fn render_slim_report_width(rep: SlimReport, opts: RenderOpts, w: u64) -> str {
     let binary: bool = opts.binary
     let color: bool = opts.color
+    let eff_w: u64 = if w < 36 { 36 } else { w }
+    let compact: bool = eff_w < 64
     let out: str = ""
     out.push(bold(color, "Universal App Slim Analysis (Read-Only Inspector)\n"))
     out.push("Found ${bold(color, format_bytes(rep.total_reclaimable_bytes, binary))} of x86_64 slices across ${rep.candidates.len()} universal binaries\n\n")
@@ -252,9 +260,17 @@ pub fn render_slim_report(rep: SlimReport, opts: RenderOpts) -> str {
     for i in 0..rep.candidates.len() {
         let c: SlimCandidate = rep.candidates[i].clone()
         let num: str = pad_left("${i + 1}.", 3)
-        let name: str = pad_right(sanitize_terminal_text(c.app_name), 28)
         let sz: str = pad_left(format_bytes(c.x86_64_bytes, binary), 10)
-        out.push("  ${dim(color, num)} ${name} ${bold(color, sz)} x86_64  ${dim(color, sanitize_terminal_text(c.bundle_id))}\n")
+        if compact {
+            let name_w: u64 = if eff_w > 18 { eff_w - 17 } else { 14 }
+            let name: str = pad_right(truncate_visible(sanitize_terminal_text(c.app_name), name_w), name_w)
+            out.push(" ${dim(color, num)} ${name} ${bold(color, sz)}\n")
+        } else {
+            let name: str = pad_right(truncate_visible(sanitize_terminal_text(c.app_name), 28), 28)
+            let bid_w: u64 = if eff_w > 54 { eff_w - 53 } else { 16 }
+            let bid: str = truncate_visible(sanitize_terminal_text(c.bundle_id), bid_w)
+            out.push("  ${dim(color, num)} ${name} ${bold(color, sz)} x86_64  ${dim(color, bid)}\n")
+        }
     }
     out
 }
