@@ -352,6 +352,7 @@ priv fn dispatch_cli_inner(
                 let sampler: StatusSampler = StatusSampler {}
                 let prev_w: u64 = 0
                 let prev_h: u64 = 0
+                let last_lines: u64 = 0
                 let i: u64 = 0
                 loop {
                     let st: SystemStatus = collect_system_status_sampled(mut sampler)
@@ -372,11 +373,12 @@ priv fn dispatch_cli_inner(
                         fr.push_block(body)
                         prev_w = lay.cols
                         prev_h = lay.rows
+                        last_lines = fr.lines.len()
                         write_out_str(fr.render_str())?
                     }
                     i += 1
                     if max_n > 0 && i >= max_n {
-                        if !json && !piped { write_out_str("\n")? }
+                        if !json && !piped && last_lines < prev_h { write_out_str("\n")? }
                         break
                     }
                     std.sys.Clock.sleep(std.time.Duration { ns: std.u64.saturating_mul(step_s, 1_000_000_000).to_i64() })

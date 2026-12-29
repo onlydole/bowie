@@ -251,8 +251,13 @@ pub fn render_slim_report_width(rep: SlimReport, opts: RenderOpts, w: u64) -> st
     let eff_w: u64 = if w < 36 { 36 } else { w }
     let compact: bool = eff_w < 64
     let out: str = ""
-    out.push(bold(color, "Universal App Slim Analysis (Read-Only Inspector)\n"))
-    out.push("Found ${bold(color, format_bytes(rep.total_reclaimable_bytes, binary))} of x86_64 slices across ${rep.candidates.len()} universal binaries\n\n")
+    if compact {
+        out.push("${bold(color, truncate_visible("Universal App Slim (Read-Only)", eff_w))}\n")
+        out.push("${truncate_visible("Found ${bold(color, format_bytes(rep.total_reclaimable_bytes, binary))} in ${rep.candidates.len()} binaries", eff_w)}\n\n")
+    } else {
+        out.push(bold(color, "Universal App Slim Analysis (Read-Only Inspector)\n"))
+        out.push("Found ${bold(color, format_bytes(rep.total_reclaimable_bytes, binary))} of x86_64 slices across ${rep.candidates.len()} universal binaries\n\n")
+    }
     if rep.candidates.is_empty() {
         out.push(green(color, "  ✓ No slimming candidates found.\n"))
         return out

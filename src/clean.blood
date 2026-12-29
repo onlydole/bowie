@@ -905,7 +905,8 @@ pub fn render_clean_plan_width(plan: CleanPlan, home: str, opts: RenderOpts, w: 
     let out: str = ""
     let items_tail: str = if plan.total_items > 0 { " (${plan.total_items} files)" } else { "" }
     out.push(bold(color, "Clean Scan (${plan.category_filter})\n"))
-    out.push("Found ${bold(color, format_bytes(plan.total_size, binary))} across ${plan.candidates.len()} targets${items_tail}\n\n")
+    let sum_line: str = "Found ${bold(color, format_bytes(plan.total_size, binary))} across ${plan.candidates.len()} targets${items_tail}"
+    out.push("${if compact { truncate_visible(sum_line, eff_w) } else { sum_line }}\n\n")
     if plan.candidates.is_empty() {
         out.push(green(color, "  ✓ Nothing to clean — system is already tidy.\n"))
         return out

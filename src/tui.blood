@@ -29,8 +29,8 @@ pub struct TermLayout {
 /// Computes responsive breakpoints from raw `(cols, rows)`.
 /// Invariant: `frame_w <= cols` ALWAYS so box borders and rows NEVER auto-wrap!
 pub fn compute_layout(cols: u64, rows: u64) -> TermLayout {
-    let eff_cols: u64 = if cols < 24 { 24 } else { cols }
-    let eff_rows: u64 = if rows < 10 { 10 } else { rows }
+    let eff_cols: u64 = if cols < 20 { 20 } else { cols }
+    let eff_rows: u64 = if rows < 6 { 6 } else { rows }
     let compact: bool = eff_cols < 60
     let short: bool = eff_rows < 18
     let frame_w: u64 = if compact {
@@ -1510,7 +1510,10 @@ pub fn run_interactive_analyze(
                         }
                     },
                     .Char { ch } if ch == 'r' || ch == 'R' => {
-                        if use_cache { session_invalidate_path(mut sess, current) }
+                        if use_cache {
+                            session_invalidate_path(mut sess, rep.path)
+                            if current != rep.path { session_invalidate_path(mut sess, current) }
+                        }
                         first = true
                         let (r2, t2) = load_analyze_dir(current, home, active_ignore.view_of(), top_n, .Force, use_cache, "Rescanning folder", opts, mut sess)
                         rep = r2; toast = t2

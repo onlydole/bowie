@@ -487,7 +487,8 @@ test "responsive layout, TuiFrame invariants, CJK/emoji display width, middle pa
 
     // Responsive breakpoints: EVERY viewport from 36x14 mobile to 120x40 desktop
     // guarantees frame_w <= cols, every rendered line <= cols, and total lines <= rows!
-    let viewports: [(u64, u64); 6] = [
+    let viewports: [(u64, u64); 7] = [
+        (48, 8),
         (36, 14),
         (44, 20),
         (52, 25),
@@ -512,6 +513,7 @@ test "responsive layout, TuiFrame invariants, CJK/emoji display width, middle pa
         fr.bottom()
         assert fr.lines.len() <= rows
         for li in 0..fr.lines.len() {
+            assert !fr.lines[li].contains("\n")
             assert display_width(fr.lines[li]) <= cols
         }
         let wire: str = fr.render_str()

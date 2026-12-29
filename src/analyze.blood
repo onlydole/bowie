@@ -1106,12 +1106,13 @@ pub fn render_analyze_report_width(rep: AnalyzeReport, home: str, opts: RenderOp
     } else {
         "${rep.entries.len()} items"
     }
-    out.push(bold(color, "Analyze Disk: ${shown_root}"))
-    out.push("  (${total_str}${partial_suffix}, ${count_meta}")
-    if rep.scan_status != "complete" {
-        out.push(", ${yellow(color, rep.scan_status)}")
+    let status_tail: str = if rep.scan_status != "complete" { ", ${yellow(color, rep.scan_status)}" } else { "" }
+    if compact {
+        out.push("${bold(color, truncate_visible("Analyze: ${shown_root}", eff_w))}\n")
+        out.push("${truncate_visible("${total_str}${partial_suffix} (${count_meta}${status_tail})", eff_w)}\n\n")
+    } else {
+        out.push("${bold(color, "Analyze Disk: ${shown_root}")}  (${total_str}${partial_suffix}, ${count_meta}${status_tail})\n\n")
     }
-    out.push(")\n\n")
 
     if rep.entries.is_empty() {
         out.push(dim(color, "  (empty directory or all entries ignored)\n"))

@@ -292,7 +292,7 @@ pub fn card_top(title: str, width: u64, color: bool) -> str {
     let dashes: str = repeat_str("─", fill_n)
     let out: str = gray(color, "╭─ ")
     out.push(bold(color, t))
-    out.push(gray(color, " ${dashes}╮\n"))
+    out.push("${gray(color, " ${dashes}╮")}\n")
     out
 }
 
@@ -310,7 +310,7 @@ pub fn card_line(content: str, width: u64, color: bool) -> str {
     out.push("  ")
     out.push(fitted)
     out.push(pad)
-    out.push(gray(color, "│\n"))
+    out.push("${gray(color, "│")}\n")
     out
 }
 
@@ -338,7 +338,7 @@ pub fn rule_top(title: str, width: u64, color: bool) -> str {
     let dashes: str = repeat_str("─", fill_n)
     let out: str = gray(color, "─ ")
     out.push(bold(color, t))
-    out.push(gray(color, " ${dashes}\n"))
+    out.push("${gray(color, " ${dashes}")}\n")
     out
 }
 

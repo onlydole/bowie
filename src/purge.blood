@@ -347,7 +347,7 @@ priv fn check_git_tracked(artifact_path: str) -> Option<str> needs { std.sys.Fs,
     std.sys.arg(mut cmd, rel)
     std.sys.timeout(mut cmd, 5_000_000_000u64)
     let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
-        std.sys.IoError { .. } => return .None,
+        std.sys.IoError { .. } => return .Some("git tracked-file check failed to spawn (fail-closed)"),
     }
     if out.timed_out {
         return .Some("git tracked-file check timed out (fail-closed)")
@@ -754,6 +754,8 @@ pub fn scan_purge_live(
                 } else {
                     git_guard_reasons[p_idx] = "git tracked-file check failed (fail-closed)"
                 }
+            } else {
+                git_guard_reasons[p_idx] = "git tracked-file check failed to run (fail-closed)"
             }
         }
         gw_start = gw_end
@@ -1012,8 +1014,14 @@ pub fn render_purge_plan_width(plan: PurgePlan, home: str, opts: RenderOpts, w: 
     let compact: bool = eff_w < 68
     let out: str = ""
     out.push(bold(color, "Purge Project Artifacts\n"))
-    out.push("Found ${bold(color, format_bytes(plan.total_size, binary))} across ${plan.candidates.len()} artifacts ")
-    out.push("(${format_bytes(plan.selected_size, binary)} preselected, threshold ${plan.min_age_days}d)\n\n")
+    if compact {
+        let sum1: str = "Found ${bold(color, format_bytes(plan.total_size, binary))} (${plan.candidates.len()} items)"
+        let sum2: str = dim(color, "${format_bytes(plan.selected_size, binary)} preselected, ${plan.min_age_days}d age")
+        out.push("${truncate_visible(sum1, eff_w)}\n${truncate_visible(sum2, eff_w)}\n\n")
+    } else {
+        out.push("Found ${bold(color, format_bytes(plan.total_size, binary))} across ${plan.candidates.len()} artifacts ")
+        out.push("(${format_bytes(plan.selected_size, binary)} preselected, threshold ${plan.min_age_days}d)\n\n")
+    }
     if plan.candidates.is_empty() {
         out.push(green(color, "  ✓ No rebuildable project artifacts found.\n"))
         return out
