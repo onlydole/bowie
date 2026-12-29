@@ -619,14 +619,7 @@ priv fn clean_directory_contents(
         match outcome_res {
             .Ok(o) => {
                 if o.action == "CANCELLED" {
-                    if o.bytes_freed > 0 {
-                        logger.record("PARTIAL", o.path, o.bytes_freed, "", "clean (stopped by user)")
-                        freed = std.u64.saturating_add(freed, o.bytes_freed)
-                        removed += 1
-                        prog.record(0, o.bytes_freed, 0, false, "")
-                    } else {
-                        skipped += 1
-                    }
+                    skipped += 1
                     break
                 }
                 if !(mode is .DryRun) {
@@ -849,29 +842,15 @@ pub fn execute_clean_live(
             match outcome_res {
                 .Ok(o) => {
                     if o.action == "CANCELLED" {
-                        if o.bytes_freed > 0 {
-                            logger.record("PARTIAL", o.path, o.bytes_freed, "", "clean (stopped by user)")
-                            removed_count += 1
-                            total_bytes_freed = std.u64.saturating_add(total_bytes_freed, o.bytes_freed)
-                            results.push(CleanExecItem {
-                                category: item.category.clone(),
-                                label: item.label.clone(),
-                                path: item.path.clone(),
-                                action: "REMOVED",
-                                bytes_freed: o.bytes_freed,
-                                reason: "stopped early by user",
-                            })
-                        } else {
-                            skipped_count += 1
-                            results.push(CleanExecItem {
-                                category: item.category.clone(),
-                                label: item.label.clone(),
-                                path: item.path.clone(),
-                                action: "SKIPPED",
-                                bytes_freed: 0,
-                                reason: "stopped by user",
-                            })
-                        }
+                        skipped_count += 1
+                        results.push(CleanExecItem {
+                            category: item.category.clone(),
+                            label: item.label.clone(),
+                            path: item.path.clone(),
+                            action: "SKIPPED",
+                            bytes_freed: 0,
+                            reason: "stopped by user",
+                        })
                         break
                     }
                     logger.record(o.action, o.path, o.bytes_freed, o.dest, "clean")

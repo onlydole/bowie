@@ -1510,8 +1510,9 @@ pub fn run_interactive_analyze(
                         }
                     },
                     .Char { ch } if ch == 'r' || ch == 'R' => {
-                        session_invalidate_path(mut sess, current); first = true
-                        let (r2, t2) = load_analyze_dir(current, home, active_ignore.view_of(), top_n, .Force, false, "Rescanning folder", opts, mut sess)
+                        if use_cache { session_invalidate_path(mut sess, current) }
+                        first = true
+                        let (r2, t2) = load_analyze_dir(current, home, active_ignore.view_of(), top_n, .Force, use_cache, "Rescanning folder", opts, mut sess)
                         rep = r2; toast = t2
                     },
                     .Char { ch } if (ch == 'd' || ch == 'D') && !vis.is_empty() => {

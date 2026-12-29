@@ -351,36 +351,34 @@ priv fn dispatch_cli_inner(
                 let max_n: u64 = count ?? 0
                 let sampler: StatusSampler = StatusSampler {}
                 let prev_w: u64 = 0
+                let prev_h: u64 = 0
                 let i: u64 = 0
                 loop {
                     let st: SystemStatus = collect_system_status_sampled(mut sampler)
                     if json || piped {
                         emit_json<SystemStatus>(st, false)?
                     } else {
-                        let w: u64 = cli_term_width()
+                        let lay: TermLayout = tui_layout()
                         let body: str = render_status_dashboard_rich(
                             st,
                             ropts,
-                            w,
+                            lay.frame_w,
                             sampler.cpu_history.view_of(),
                             sampler.mem_history.view_of(),
                             false,
                         )
-                        let frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body.len() + 256)
-                        frame.push_str("\x1b[?2026h")
-                        if i == 0 || w != prev_w { frame.push_str("\x1b[2J") }
-                        frame.push_str("\x1b[H")
-                        let blines: Vec<str> = body.lines()
-                        for ln in blines {
-                            frame.push_str(ln)
-                            frame.push_str("\x1b[0m\x1b[K\n")
-                        }
-                        frame.push_str("\x1b[J\x1b[?2026l")
-                        prev_w = w
-                        write_out_str(frame.to_str() ?? "")?
+                        let clear_m: FrameClear = if i == 0 || lay.cols != prev_w || lay.rows != prev_h { .Full } else { .Reuse }
+                        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_m)
+                        fr.push_block(body)
+                        prev_w = lay.cols
+                        prev_h = lay.rows
+                        write_out_str(fr.render_str())?
                     }
                     i += 1
-                    if max_n > 0 && i >= max_n { break }
+                    if max_n > 0 && i >= max_n {
+                        if !json && !piped { write_out_str("\n")? }
+                        break
+                    }
                     std.sys.Clock.sleep(std.time.Duration { ns: std.u64.saturating_mul(step_s, 1_000_000_000).to_i64() })
                 }
                 return 0u8

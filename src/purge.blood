@@ -951,29 +951,15 @@ pub fn execute_purge_live(
         match res {
             .Ok(o) => {
                 if o.action == "CANCELLED" {
-                    if o.bytes_freed > 0 {
-                        logger.record("PARTIAL", o.path, o.bytes_freed, "", "purge (stopped by user)")
-                        removed_count += 1
-                        total_bytes_freed = std.u64.saturating_add(total_bytes_freed, o.bytes_freed)
-                        results.push(CleanExecItem {
-                            category: "Purge",
-                            label: "${item.project_name}/${item.artifact_name}",
-                            path: item.path.clone(),
-                            action: "REMOVED",
-                            bytes_freed: o.bytes_freed,
-                            reason: "stopped early by user",
-                        })
-                    } else {
-                        skipped_count += 1
-                        results.push(CleanExecItem {
-                            category: "Purge",
-                            label: "${item.project_name}/${item.artifact_name}",
-                            path: item.path.clone(),
-                            action: "SKIPPED",
-                            bytes_freed: 0,
-                            reason: "stopped by user",
-                        })
-                    }
+                    skipped_count += 1
+                    results.push(CleanExecItem {
+                        category: "Purge",
+                        label: "${item.project_name}/${item.artifact_name}",
+                        path: item.path.clone(),
+                        action: "SKIPPED",
+                        bytes_freed: 0,
+                        reason: "stopped by user",
+                    })
                     break
                 }
                 logger.record(o.action, o.path, o.bytes_freed, o.dest, "purge")
