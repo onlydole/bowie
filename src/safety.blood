@@ -1140,11 +1140,16 @@ priv fn is_watched_user_state_dir(low: str) -> bool {
         || low == "jetbrains" || low == ".git"
 }
 
+priv struct PreflightTreeResult {
+    measured: u64,
+    visit_order: Vec<str>,
+    dir_bytes: Vec<u64>,
+}
+
 /// Checks recursively whether a directory tree contains any cross-device mount (`st_dev` differs)
 /// or any protected/ignored descendant before `remove_tree` touches disk.
-/// When `measure_bytes` is true, accumulates byte size in the SAME pass (eliminating a separate
-/// recursive `measure_tree` walk before deletion). When false, skips `lstat` on regular files
-/// (since mountpoints are directories) for ~10x fewer syscalls on large trees like `node_modules`.
+/// Stats EVERY entry (including regular files, catching Linux regular-file bind mounts),
+/// deduplicates hard links (`nlink > 1`) via `FileId`, and returns accumulated bytes.
 priv fn preflight_tree_safe(root: str, root_dev: u64, whitelist: [str], measure_bytes: bool) -> u64 needs { std.sys.Fs } fails { SafetyRefusal } {
     let root_norm: str = normalize_lexical_path(root)
     let root_low: str = unwrap_data_volume_firmlink(bowie.ascii_lower(root_norm))
@@ -1188,9 +1193,6 @@ priv fn preflight_tree_safe(root: str, root_dev: u64, whitelist: [str], measure_
                 }
                 check_protected_user_state(child, child_low)?
             }
-            if !measure_bytes && (e.kind is .File) {
-                continue
-            }
             let cst: std.sys.Stat = try { std.sys.Fs.stat(child)? } catch {
                 std.sys.IoError { .. } => continue,
             }
@@ -1223,6 +1225,109 @@ priv fn preflight_tree_safe(root: str, root_dev: u64, whitelist: [str], measure_
         }
     }
     measured
+}
+
+/// Live-streaming variant of `preflight_tree_safe` that ticks `prog` and polls `Esc` every 16
+/// directories, enforces all cross-device/protected/ignore checks on every file and directory,
+/// and records parent-before-child `visit_order` + per-directory bytes for responsive deletion.
+priv fn preflight_tree_safe_live(
+    root: str,
+    root_dev: u64,
+    whitelist: [str],
+    mut prog: bowie.LiveProgress,
+) -> PreflightTreeResult needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } fails { SafetyRefusal } {
+    let root_norm: str = normalize_lexical_path(root)
+    let root_lbl: str = bowie.path_basename(root_norm)
+    let root_low: str = unwrap_data_volume_firmlink(bowie.ascii_lower(root_norm))
+    let rules: PreflightRules = compile_preflight_rules(root_low, whitelist)
+    let root_in_watched_ctx: bool = root_low.contains("/perfpowertelemetry")
+        || root_low.contains("/prometheus")
+        || root_low.contains("/pypoetry")
+        || root_low.contains("/jetbrains")
+        || root_low.contains("/.git")
+
+    let stack: Vec<str> = [root_norm]
+    let stack_watched: Vec<bool> = [root_in_watched_ctx]
+    let visit_order: Vec<str> = []
+    let dir_bytes: Vec<u64> = []
+    let seen_inodes: Set<str> = Set.new()
+    let visited: u64 = 0
+    let measured: u64 = 0
+    while !stack.is_empty() {
+        if prog.cancelled {
+            return PreflightTreeResult { measured: 0, visit_order: [], dir_bytes: [] }
+        }
+        let idx: u64 = stack.len() - 1
+        let cur: str = stack[idx].clone()
+        let cur_watched: bool = stack_watched[idx]
+        stack.truncate(idx)
+        stack_watched.truncate(idx)
+        visited += 1
+        if visited > 50_000 {
+            return PreflightTreeResult { measured, visit_order, dir_bytes }
+        }
+        if prog.enabled && (visited % 16 == 0) {
+            prog.tick_active("Checking ${root_lbl}: ${bowie.path_basename(cur)}")
+            if prog.cancelled {
+                return PreflightTreeResult { measured: 0, visit_order: [], dir_bytes: [] }
+            }
+        }
+        let cur_local_bytes: u64 = 0
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(cur)? } catch {
+            std.sys.IoError { .. } => continue,
+        }
+        let cur_slash: str = if cur == "/" { "/" } else { "${cur}/" }
+        for e in entries {
+            let child: str = "${cur_slash}${e.name}"
+            let name_low: str = bowie.ascii_lower(e.name)
+            let child_watched: bool = cur_watched || is_watched_user_state_dir(name_low)
+            let need_low: bool = !rules.empty || cur_watched || is_potential_protected_leaf(name_low)
+            if need_low {
+                let child_low: str = unwrap_data_volume_firmlink(bowie.ascii_lower(child))
+                if preflight_matches_rule(child_low, rules) is .Some(rule) {
+                    fail SafetyRefusal {
+                        kind: .WhitelistedDescendant,
+                        path: bowie.sanitize_terminal_text(child),
+                        reason: "subtree contains protected ignore-list entry (${bowie.sanitize_terminal_text(rule)})",
+                    }
+                }
+                check_protected_user_state(child, child_low)?
+            }
+            let cst: std.sys.Stat = try { std.sys.Fs.stat(child)? } catch {
+                std.sys.IoError { .. } => continue,
+            }
+            if root_dev != 0 && cst.dev != 0 && cst.dev != root_dev {
+                fail SafetyRefusal {
+                    kind: .CrossDeviceMount,
+                    path: bowie.sanitize_terminal_text(child),
+                    reason: "refusing recursive delete across mounted filesystem boundary",
+                }
+            }
+            if cst.kind is .Dir {
+                stack.push(child)
+                stack_watched.push(child_watched)
+            } else {
+                let unique_inode: bool = if cst.nlink <= 1 {
+                    true
+                } else {
+                    match std.sys.Stat.file_id(cst) {
+                        .Some(fid) => {
+                            let key: str = "${fid.dev}:${fid.low}:${fid.high}"
+                            seen_inodes.insert(move key)
+                        },
+                        .None => true,
+                    }
+                }
+                if unique_inode {
+                    measured = std.u64.saturating_add(measured, cst.len)
+                    cur_local_bytes = std.u64.saturating_add(cur_local_bytes, cst.len)
+                }
+            }
+        }
+        visit_order.push(cur)
+        dir_bytes.push(cur_local_bytes)
+    }
+    PreflightTreeResult { measured, visit_order, dir_bytes }
 }
 
 /// Allocates a collision-free destination path inside `trash_dir` using atomic `create_dir_mode`
@@ -1281,6 +1386,39 @@ priv fn try_macos_native_trash(resolved_path: str) -> bool needs { std.sys.Fs, s
     }
 }
 
+priv fn verify_delete_boundary(
+    target: ValidatedPath,
+    expected_id: Option<std.sys.FileId>,
+) -> std.sys.Stat needs { std.sys.Fs } fails { SafetyRefusal, std.sys.IoError } {
+    let p: str = target.resolved.clone()
+    let parent_now: str = normalize_lexical_path(std.sys.Fs.resolve(bowie.path_dirname(target.normalized))?)
+    if parent_now != target.expected_parent {
+        fail SafetyRefusal {
+            kind: .IdentityChanged,
+            path: bowie.sanitize_terminal_text(p),
+            reason: "parent directory changed between validation and deletion",
+        }
+    }
+    let cur_st: std.sys.Stat = std.sys.Fs.stat(p)?
+    if expected_id is .Some(want_id) {
+        match std.sys.Stat.file_id(cur_st) {
+            .Some(cur_id) => if cur_id != want_id {
+                fail SafetyRefusal {
+                    kind: .IdentityChanged,
+                    path: bowie.sanitize_terminal_text(p),
+                    reason: "file identity (dev/inode) changed between scan and deletion",
+                }
+            },
+            .None => fail SafetyRefusal {
+                kind: .IdentityChanged,
+                path: bowie.sanitize_terminal_text(p),
+                reason: "could not verify file identity at deletion boundary",
+            },
+        }
+    }
+    cur_st
+}
+
 /// Executes a deletion ONLY on a compile-time sealed `ValidatedPath`.
 /// - Re-resolves parent directory just before syscall to prevent parent-swap TOCTOU.
 /// - Re-verifies `expected_id` (FileId) at the deletion boundary (fails closed if missing or changed).
@@ -1308,35 +1446,7 @@ pub fn execute_delete(
         _ => (),
     }
 
-    // Re-verify parent resolution against the proof captured during `validate_path`.
-    let parent_now: str = normalize_lexical_path(std.sys.Fs.resolve(bowie.path_dirname(target.normalized))?)
-    if parent_now != target.expected_parent {
-        fail SafetyRefusal {
-            kind: .IdentityChanged,
-            path: bowie.sanitize_terminal_text(p),
-            reason: "parent directory changed between validation and deletion",
-        }
-    }
-
-    let cur_st: std.sys.Stat = std.sys.Fs.stat(p)?
-    // Fail-closed anti-TOCTOU identity verification whenever caller captured a FileId.
-    if expected_id is .Some(want_id) {
-        match std.sys.Stat.file_id(cur_st) {
-            .Some(cur_id) => if cur_id != want_id {
-                fail SafetyRefusal {
-                    kind: .IdentityChanged,
-                    path: bowie.sanitize_terminal_text(p),
-                    reason: "file identity (dev/inode) changed between scan and deletion",
-                }
-            },
-            .None => fail SafetyRefusal {
-                kind: .IdentityChanged,
-                path: bowie.sanitize_terminal_text(p),
-                reason: "could not verify file identity at deletion boundary",
-            },
-        }
-    }
-
+    let cur_st: std.sys.Stat = verify_delete_boundary(target, expected_id)?
     let eff_bytes: u64 = bytes_estimate
     if cur_st.kind is .Dir {
         let eff_wl: Vec<str> = expand_canonical_whitelist(whitelist)
@@ -1382,5 +1492,85 @@ pub fn execute_delete(
                 bytes_freed: eff_bytes,
             }
         },
+    }
+}
+
+/// Live-streaming variant of `execute_delete` for interactive `clean` and `purge`:
+/// polls `Esc` and updates `LiveProgress` during preflight, checks cancellation before removal,
+/// and removes large directory trees bottom-up so huge subtrees never freeze the UI.
+pub fn execute_delete_live(
+    target: ValidatedPath,
+    mode: DeleteMode,
+    trash_dir: str,
+    whitelist: [str],
+    expected_id: Option<std.sys.FileId>,
+    bytes_estimate: u64,
+    stamp_secs: u64,
+    mut prog: bowie.LiveProgress,
+) -> DeleteOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } fails { SafetyRefusal, std.sys.IoError } {
+    if !prog.enabled || (mode is .DryRun) || (mode is .Trash) {
+        return execute_delete(target, mode, trash_dir, whitelist, expected_id, bytes_estimate, stamp_secs)?
+    }
+    let p: str = target.resolved.clone()
+    let cur_st: std.sys.Stat = verify_delete_boundary(target, expected_id)?
+    let eff_bytes: u64 = bytes_estimate
+    let preflight: PreflightTreeResult = PreflightTreeResult { measured: 0, visit_order: [], dir_bytes: [] }
+    if cur_st.kind is .Dir {
+        let eff_wl: Vec<str> = expand_canonical_whitelist(whitelist)
+        preflight = preflight_tree_safe_live(p, cur_st.dev, eff_wl.view_of(), mut prog)?
+        if prog.cancelled {
+            return DeleteOutcome { path: p, action: "CANCELLED", dest: "", bytes_freed: 0 }
+        }
+        if eff_bytes == 0 { eff_bytes = preflight.measured }
+    } else if eff_bytes == 0 {
+        eff_bytes = cur_st.len
+    }
+
+    let root_lbl: str = bowie.path_basename(p)
+    prog.tick_active("Clearing ${root_lbl}")
+    if prog.cancelled {
+        return DeleteOutcome { path: p, action: "CANCELLED", dest: "", bytes_freed: 0 }
+    }
+
+    if (cur_st.kind is .Dir) && preflight.visit_order.len() > 32 {
+        let total_d: u64 = preflight.visit_order.len()
+        let removed_bytes: u64 = 0
+        let k: u64 = total_d
+        while k > 0 {
+            k -= 1
+            if prog.cancelled {
+                return DeleteOutcome { path: p, action: "CANCELLED", dest: "", bytes_freed: removed_bytes }
+            }
+            let done_d: u64 = total_d - k
+            let d_path: str = preflight.visit_order[k].clone()
+            if done_d % 8 == 0 || k == 0 {
+                prog.tick_active("Clearing ${root_lbl} (${done_d}/${total_d}): ${bowie.path_basename(d_path)}")
+                if prog.cancelled {
+                    return DeleteOutcome { path: p, action: "CANCELLED", dest: "", bytes_freed: removed_bytes }
+                }
+            }
+            try {
+                std.sys.Fs.remove_tree(d_path)?
+            } catch {
+                std.sys.IoError { kind, path } => if !(kind is .NotFound) {
+                    fail std.sys.io(kind, path)
+                },
+            }
+            removed_bytes = std.u64.saturating_add(removed_bytes, preflight.dir_bytes[k])
+        }
+        return DeleteOutcome {
+            path: p,
+            action: "REMOVED",
+            dest: "",
+            bytes_freed: if eff_bytes > 0 { eff_bytes } else { removed_bytes },
+        }
+    }
+
+    std.sys.Fs.remove_tree(p)?
+    DeleteOutcome {
+        path: p,
+        action: "REMOVED",
+        dest: "",
+        bytes_freed: eff_bytes,
     }
 }

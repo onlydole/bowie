@@ -606,7 +606,7 @@ priv fn clean_directory_contents(
             0
         }
         let outcome_res: Result<bowie.safety.DeleteOutcome, str> = try {
-            .Ok(bowie.safety.execute_delete(validated, mode, trash_dir, ignore_list, child_fid, est_bytes, stamp_secs)?)
+            .Ok(bowie.safety.execute_delete_live(validated, mode, trash_dir, ignore_list, child_fid, est_bytes, stamp_secs, mut prog)?)
         } catch {
             std.sys.IoError { kind, .. } => if kind is .NotFound {
                 skipped += 1
@@ -618,6 +618,17 @@ priv fn clean_directory_contents(
         }
         match outcome_res {
             .Ok(o) => {
+                if o.action == "CANCELLED" {
+                    if o.bytes_freed > 0 {
+                        logger.record("PARTIAL", o.path, o.bytes_freed, "", "clean (stopped by user)")
+                        freed = std.u64.saturating_add(freed, o.bytes_freed)
+                        removed += 1
+                        prog.record(0, o.bytes_freed, 0, false, "")
+                    } else {
+                        skipped += 1
+                    }
+                    break
+                }
                 if !(mode is .DryRun) {
                     logger.record(o.action, o.path, o.bytes_freed, o.dest, "clean")
                 }
@@ -817,7 +828,7 @@ pub fn execute_clean_live(
                 .None
             }
             let outcome_res: Result<bowie.safety.DeleteOutcome, str> = try {
-                .Ok(bowie.safety.execute_delete(validated, mode, trash_dir, ignore_list, want_id, item.size, stamp_secs)?)
+                .Ok(bowie.safety.execute_delete_live(validated, mode, trash_dir, ignore_list, want_id, item.size, stamp_secs, mut prog)?)
             } catch {
                 std.sys.IoError { kind, .. } => if kind is .NotFound {
                     skipped_count += 1
@@ -837,6 +848,32 @@ pub fn execute_clean_live(
             }
             match outcome_res {
                 .Ok(o) => {
+                    if o.action == "CANCELLED" {
+                        if o.bytes_freed > 0 {
+                            logger.record("PARTIAL", o.path, o.bytes_freed, "", "clean (stopped by user)")
+                            removed_count += 1
+                            total_bytes_freed = std.u64.saturating_add(total_bytes_freed, o.bytes_freed)
+                            results.push(CleanExecItem {
+                                category: item.category.clone(),
+                                label: item.label.clone(),
+                                path: item.path.clone(),
+                                action: "REMOVED",
+                                bytes_freed: o.bytes_freed,
+                                reason: "stopped early by user",
+                            })
+                        } else {
+                            skipped_count += 1
+                            results.push(CleanExecItem {
+                                category: item.category.clone(),
+                                label: item.label.clone(),
+                                path: item.path.clone(),
+                                action: "SKIPPED",
+                                bytes_freed: 0,
+                                reason: "stopped by user",
+                            })
+                        }
+                        break
+                    }
                     logger.record(o.action, o.path, o.bytes_freed, o.dest, "clean")
                     removed_count += 1
                     total_bytes_freed = std.u64.saturating_add(total_bytes_freed, o.bytes_freed)

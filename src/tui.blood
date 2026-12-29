@@ -692,6 +692,30 @@ pub enum ResultAction { Back, Rescan, History }
 
 pub enum AppPickAction { Picked { app: InstalledApp }, Rescan, Cancel }
 
+priv fn try_inline_ignore(config_dir: str, home: str, raw_path: str) -> Result<(bool, str), str> needs { std.sys.Fs } {
+    if raw_path != raw_path.trim() {
+        return .Err("path has leading or trailing whitespace and cannot be protected safely")
+    }
+    let expected: str = bowie.safety.normalize_lexical_path(raw_path)
+    let norm_res: Result<str, str> = try { .Ok(normalize_ignore_input(raw_path, home)?) } catch {
+        std.sys.IoError { kind, .. } => .Err(kind.message()),
+        IgnoreInputError { reason } => .Err(reason),
+    }
+    let norm: str = match norm_res {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    let rules_probe: Vec<str> = [norm.clone()]
+    if norm != expected || (bowie.safety.matches_ignore_rule(raw_path, rules_probe.view_of()) is .None) {
+        return .Err("path cannot be represented losslessly in ignore list")
+    }
+    try { .Ok(ignore_add(config_dir, home, raw_path)?) } catch {
+        std.sys.IoError { kind, .. } => .Err(kind.message()),
+        std.Malformed { .. } => .Err("invalid ignore encoding"),
+        IgnoreInputError { reason } => .Err(reason),
+    }
+}
+
 priv fn collect_unique_tags(items: [ChecklistItem]) -> Vec<str> {
     let tags: Vec<str> = []
     for i in 0..items.len() {
@@ -844,12 +868,7 @@ pub fn tui_checklist(
                     .Char { ch } if (ch == 'i' || ch == 'I') && spec.allow_ignore && !visible_idx.is_empty() && !config_dir.is_empty() => {
                         let idx: u64 = visible_idx[cursor]
                         if !items[idx].path.is_empty() {
-                            let res: Result<(bool, str), str> = try { .Ok(ignore_add(config_dir, home, items[idx].path)?) } catch {
-                                std.sys.IoError { kind, .. } => .Err(kind.message()),
-                                std.Malformed { .. } => .Err("invalid ignore encoding"),
-                                IgnoreInputError { reason } => .Err(reason),
-                            }
-                            match res {
+                            match try_inline_ignore(config_dir, home, items[idx].path) {
                                 .Ok((added, stored)) => {
                                     selected[idx] = false
                                     ignored_flags[idx] = true
@@ -1287,9 +1306,6 @@ priv fn load_analyze_dir(
     mut sess: SessionCache,
 ) -> (AnalyzeReport, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Poll } {
     let ns: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
-    if !use_cache {
-        session_invalidate_path(mut sess, dir)
-    }
     let short_d: str = shorten_home(dir, home)
     let prog: LiveProgress = if (hud is .Force) || !use_cache || !sess.analyze_reports.contains_str(dir) {
         LiveProgress.start(
@@ -1467,12 +1483,7 @@ pub fn run_interactive_analyze(
                     .Char { ch } if ch == '?' => { tui_help_modal(color)?; first = true },
                     .Char { ch } if (ch == 'i' || ch == 'I') && !vis.is_empty() && !config_dir.is_empty() => {
                         let target: AnalyzeEntry = rep.entries[vis[cursor]].clone()
-                        let res: Result<(bool, str), str> = try { .Ok(ignore_add(config_dir, home, target.path)?) } catch {
-                            std.sys.IoError { kind, .. } => .Err(kind.message()),
-                            std.Malformed { .. } => .Err("invalid ignore encoding"),
-                            IgnoreInputError { reason } => .Err(reason),
-                        }
-                        match res {
+                        match try_inline_ignore(config_dir, home, target.path) {
                             .Ok((added, stored)) => {
                                 if !active_ignore.contains(stored) { active_ignore.push(stored.clone()) }
                                 toast = if added { green(color, "✓ Protected ${shorten_home(stored, home)}") } else { dim(color, "Already protected") }
