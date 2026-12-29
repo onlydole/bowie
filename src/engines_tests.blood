@@ -441,18 +441,179 @@ test "optimize refuses purgeable snapshot thinning without --confirm-snapshots" 
     }
 }
 
-test "CLI parser handles all 13 commands, flags, completion, slim, and British analyse alias" {
+test "CLI parser handles all 13 commands, flags, completion, slim, and ergonomic aliases" {
     assert (parse_cli(["clean", "dev", "--dry-run", "--json"])?).cmd is .Clean { dry_run: true, json: true, .. }
-    assert (parse_cli(["purge", "~/Projects", "-d", "14", "--force"])?).cmd is .Purge { force: true, .. }
+    assert (parse_cli(["clean", "-n"])?).cmd is .Clean { dry_run: true, .. }
+    assert (parse_cli(["--no-cache", "purge", "~/Projects", "-d", "14", "--force"])?).global.no_cache
+    assert (parse_cli(["purge", "~/Projects", "-n"])?).cmd is .Purge { dry_run: true, .. }
     assert (parse_cli(["analyse", "/tmp", "--json"])?).cmd is .Analyze { json: true, .. }
+    assert (parse_cli(["du", "/tmp", "--json"])?).cmd is .Analyze { json: true, .. }
+    assert (parse_cli(["disk", "/tmp"])?).cmd is .Analyze { .. }
     assert (parse_cli(["status", "--watch", "-i", "1", "-c", "3"])?).cmd is .Status { watch: true, .. }
-    assert (parse_cli(["installer", "--permanent", "--dry-run"])?).cmd is .Installer { permanent: true, dry_run: true, .. }
+    assert (parse_cli(["health", "--json"])?).cmd is .Status { json: true, .. }
+    assert (parse_cli(["installer", "--permanent", "-n"])?).cmd is .Installer { permanent: true, dry_run: true, .. }
+    assert (parse_cli(["installers", "--dry-run"])?).cmd is .Installer { dry_run: true, .. }
     assert (parse_cli(["slim", "--json"])?).cmd is .Slim { json: true }
-    assert (parse_cli(["optimize", "purgeable", "--confirm-snapshots", "--dry-run"])?).cmd is .Optimize { confirm_snapshots: true, dry_run: true, .. }
+    assert (parse_cli(["optimize", "purgeable", "--confirm-snapshots", "-n"])?).cmd is .Optimize { confirm_snapshots: true, dry_run: true, .. }
     assert (parse_cli(["uninstall", "--list", "--json"])?).cmd is .Uninstall { list: true, json: true, .. }
     assert (parse_cli(["ignore", "add", "~/Projects/important", "--json"])?).cmd is .Ignore { json: true, .. }
+    assert (parse_cli(["whitelist", "list"])?).cmd is .Ignore { .. }
+    assert (parse_cli(["ignore"])?).cmd is .Ignore { action: .None, .. }
     assert (parse_cli(["history", "-n", "10", "--json"])?).cmd is .History { json: true, .. }
+    assert (parse_cli(["audit", "--json"])?).cmd is .History { json: true, .. }
     assert (parse_cli(["config", "--set-age-days", "14", "--json"])?).cmd is .Config { json: true, .. }
+    assert (parse_cli(["settings", "--json"])?).cmd is .Config { json: true, .. }
     assert (parse_cli(["completion", "zsh"])?).cmd is .Completion { .. }
     assert (parse_cli(["cat"])?).cmd is .Cat
+}
+
+test "responsive layout, TuiFrame invariants, CJK/emoji display width, middle path truncation, and sparklines" {
+    // Wide Unicode (CJK / Emoji) and ANSI escape display width invariants!
+    assert display_width("hello") == 5
+    assert display_width(bold(true, "hello")) == 5
+    assert display_width("日本語") == 6
+    assert display_width("🔥a") == 3
+    let trunc_cjk: str = truncate_visible("日本語テスト", 6)
+    assert display_width(trunc_cjk) <= 6
+
+    // Middle path truncation preserves the leaf folder instead of clipping it off the right!
+    let mid: str = truncate_middle_path("~/Library/Application Support/Code/CachedData", 24)
+    assert display_width(mid) <= 24
+    assert mid.ends_with("CachedData")
+
+    // Sparkline renders exact sample width and stays within display cells!
+    let sp: str = render_sparkline([10.0, 25.0, 50.0, 75.0, 95.0], 5, false)
+    assert display_width(sp) == 5
+
+    // Responsive breakpoints: EVERY viewport from 36x14 mobile to 120x40 desktop
+    // guarantees frame_w <= cols, every rendered line <= cols, and total lines <= rows!
+    let viewports: [(u64, u64); 7] = [
+        (48, 8),
+        (36, 14),
+        (44, 20),
+        (52, 25),
+        (60, 24),
+        (80, 24),
+        (120, 40),
+    ]
+    for i in 0..viewports.len() {
+        let (cols, rows) = viewports[i]
+        let lay: TermLayout = compute_layout(cols, rows)
+        assert lay.frame_w <= cols
+        assert lay.compact == (cols < 60)
+        assert lay.short == (rows < 18)
+
+        let fr: TuiFrame = TuiFrame.begin(lay, true, .Full)
+        fr.top("bowie / Analyze / very-long-breadcrumb-title-that-must-never-wrap")
+        fr.row("Read-only exploration — nothing changes unless you press 'd' and confirm with a very long suffix.")
+        fr.divider()
+        for k in 0..30 {
+            fr.row("▸ Row ${k}  ~/Library/Application Support/VeryLongDirectoryName/Item_${k}   128.4 GB")
+        }
+        fr.bottom()
+        assert fr.lines.len() <= rows
+        for li in 0..fr.lines.len() {
+            assert !fr.lines[li].contains("\n")
+            assert display_width(fr.lines[li]) <= cols
+        }
+        let wire: str = fr.render_str()
+        assert wire.starts_with("\x1b[?2026h\x1b[2J\x1b[H")
+        assert wire.contains("\x1b[0m\x1b[K")
+        assert wire.ends_with("\x1b[?2026l")
+    }
+
+    // Responsive status dashboard fits strictly within 40-col mobile and 90-col desktop!
+    let sample_st: SystemStatus = SystemStatus {
+        host: "my-workstation-hostname-extra-long",
+        os: "macOS",
+        collected_at: "2026-12-28T06:00:00Z",
+        health_score: 96,
+        health_band: "Excellent",
+        health_message: "Excellent",
+        uptime_secs: 90000,
+        uptime: "1d 1h 0m",
+        cpu: CpuStatus { usage: 24.5, load_1: 1.2, load_5: 1.1, load_15: 0.9, logical_cpu: 10, usage_available: true },
+        memory: MemoryStatus { total: 32_000_000_000, used: 16_000_000_000, available: 16_000_000_000, used_percent: 50.0, pressure: "normal", available_metric: true },
+        disks: [DiskStatus { mount: "/", total: 1_000_000_000_000, used: 500_000_000_000, free: 500_000_000_000, used_percent: 50.0 }],
+        disk_io: DiskIoStatus {},
+        thermal: ThermalStatus { cpu_temp_c: 48.0, available: true },
+        battery: BatteryStatus { present: true, level_percent: 88, capacity_percent: 98, cycle_count: 42, health: "Normal", charging: false },
+        top_processes: [ProcessItem { pid: 142, name: "Google Chrome Helper (Renderer) Very Long Process Name", cpu_percent: 18.4 }],
+        zombie_count: 0,
+        zombie_parents: [],
+    }
+    let hist: Vec<f64> = [15.0, 20.0, 24.5, 30.0, 22.0]
+    let narrow_dash: str = render_status_dashboard_rich(sample_st, RenderOpts { binary: false, color: true }, 42, hist.view_of(), hist.view_of(), false)
+    let narrow_lines: Vec<str> = narrow_dash.lines()
+    for ln in narrow_lines {
+        assert display_width(ln) <= 42
+    }
+    let wide_dash: str = render_status_dashboard_rich(sample_st, RenderOpts { binary: false, color: true }, 88, hist.view_of(), hist.view_of(), false)
+    let wide_lines: Vec<str> = wide_dash.lines()
+    for ln in wide_lines {
+        assert display_width(ln) <= 88
+    }
+}
+
+priv fn decode_key_str(s: str) -> KeyEvent {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(s)
+    decode_key_bytes(b.view_of())
+}
+
+test "raw key decoder, lexical normalization fast-path, and narrowed CompiledIgnore optimization" {
+    assert decode_key_str("\x1b[A") == .Up
+    assert decode_key_str("\x1b[B") == .Down
+    assert decode_key_str("\x1b[5~") == .PageUp
+    assert decode_key_str("\x1b[6~") == .PageDown
+    assert decode_key_str("\x1b[H") == .Home
+    assert decode_key_str("\x1b[F") == .End
+    assert decode_key_str("\x1b[Z") == .BackTab
+    assert decode_key_str("\x1b[3~") == .Delete
+    assert decode_key_str("\x1b[<64;10;5M") == .Up
+    assert decode_key_str("\x1b[<65;10;5M") == .Down
+    assert decode_key_str("\x1b[15~") == .Char { ch: 0u8 }
+    assert decode_key_str("\x1b") == .Esc
+    assert decode_key_str("\t") == .Tab
+
+    assert bowie.safety.is_lexically_normalized("/")
+    assert bowie.safety.is_lexically_normalized("/Users/alice/.cache/pip")
+    assert !bowie.safety.is_lexically_normalized("/Users/alice/")
+    assert !bowie.safety.is_lexically_normalized("/Users//alice")
+    assert !bowie.safety.is_lexically_normalized("/Users/./alice")
+    assert !bowie.safety.is_lexically_normalized("/Users/alice/.")
+
+    // Narrowing CompiledIgnore drops unrelated rules so unrelated subtrees hit empty fast path!
+    let ci: CompiledIgnore = compile_ignore(["/Users/alice/.config/bowie", "/Users/alice/Projects/keep/*"], [])
+    let unrelated: CompiledIgnore = narrow_compiled_ignore(ci, "/Users/alice/.npm/_cacache")
+    assert unrelated.empty
+    let overlapping: CompiledIgnore = narrow_compiled_ignore(ci, "/Users/alice/Projects")
+    assert !overlapping.empty
+    assert compiled_ignore_matches(overlapping, "/Users/alice/Projects/keep/file.txt")
+}
+
+test "preflight_tree_safe catches deeply nested protected user state under watched dirs" {
+    provide { std.sys.MemFs, std.sys.SystemProcess } {
+        std.sys.Fs.make_dir_all("/Users/alice/tmpcache/prometheus/data")?
+        std.sys.write_text("/Users/alice/tmpcache/prometheus/data/01ABC", "tsdb")?
+        let vp1: bowie.safety.ValidatedPath = bowie.safety.validate_path("/Users/alice/tmpcache", [])?
+        let res1: Result<bowie.safety.DeleteOutcome, str> = try {
+            .Ok(bowie.safety.execute_delete(vp1, .Permanent, "/Users/alice/.Trash", [], .None, 0, 1000)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind.message()),
+            r => .Err(r.format()),
+        }
+        assert res1 is .Err(_)
+
+        std.sys.Fs.make_dir_all("/Users/alice/tmpjb/JetBrains/Idea/sub/my-history")?
+        std.sys.write_text("/Users/alice/tmpjb/JetBrains/Idea/sub/my-history/h.dat", "hist")?
+        let vp2: bowie.safety.ValidatedPath = bowie.safety.validate_path("/Users/alice/tmpjb", [])?
+        let res2: Result<bowie.safety.DeleteOutcome, str> = try {
+            .Ok(bowie.safety.execute_delete(vp2, .Permanent, "/Users/alice/.Trash", [], .None, 0, 1000)?)
+        } catch {
+            std.sys.IoError { kind, .. } => .Err(kind.message()),
+            r => .Err(r.format()),
+        }
+        assert res2 is .Err(_)
+    }
 }

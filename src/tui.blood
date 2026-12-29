@@ -1,11 +1,13 @@
-/// Full-screen, raw-mode, arrow-key interactive TUI for `bowie`.
+/// Full-screen, raw-mode, responsive arrow-key interactive TUI for `bowie`.
 ///
 /// Built natively on Blood's `std.sys.Tty` (`raw_mode`, `restore`, `winsize`) with:
-/// - Alternate screen buffer (`\x1b[?1049h` / `\x1b[?1049l`) + guaranteed `defer` terminal restore
-/// - Real single-keypress navigation (`↑`/`↓`/`←`/`→`, `j`/`k`/`h`/`l`, `Space`, `Enter`, `Esc`, `q`)
-/// - Dynamic terminal sizing + automatic ellipsis truncation (box borders NEVER break!)
-/// - Explicit action badges (`READ-ONLY`, `PREVIEW`, `MOVES TO TRASH`, `CACHE REMOVAL`, `DONE`)
-/// - Confirmation modals before every mutation + clear post-action completion screens
+/// - True responsive geometry (`TermLayout`): borderless hairline layout on compact/mobile
+///   terminals (<60 cols), crisp rounded cards on standard/wide terminals (>=60 cols),
+///   height-aware viewports, and live terminal resize detection.
+/// - Synchronized zero-flicker `TuiFrame` composer (`\x1b[?2026h`...`\x1b[?2026l`) with
+///   strict per-line width truncation, `\x1b[K` line clears (zero ghosting), and zero scroll.
+/// - Rich keyboard navigation (`↑`/`↓`/`←`/`→`, `j`/`k`/`h`/`l`, `PgUp`/`PgDn`/`g`/`G`,
+///   `Tab` category pills, `/` live filter, `s` sort, `i` inline protect/ignore, `?` help).
 namespace bowie
 
 /// Writes text to stdout without crashing on broken pipe.
@@ -13,77 +15,223 @@ pub fn write_out_str(text: str) needs { std.sys.Stdio } fails { std.sys.IoError 
     std.sys.Stdio.write_out_no_sigpipe(text)?
 }
 
-/// Writes text in raw mode, translating `\n` into `\r\n` so lines always start at column 0.
-pub fn raw_write(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let fixed: str = text.replace("\r\n", "\n").replace("\n", "\r\n")
-    std.sys.Stdio.write_out_no_sigpipe(fixed)?
+/// Responsive layout geometry derived from true visible terminal dimensions.
+@derive(std.Eq, std.Show, Copy)
+pub struct TermLayout {
+    pub cols: u64,
+    pub rows: u64,
+    pub compact: bool,
+    pub short: bool,
+    pub frame_w: u64,
+    pub body_w: u64,
 }
 
-/// Queries visible terminal dimensions `(cols, rows)` clamped to a clean TUI range.
-pub fn tui_term_size() -> (u64, u64) needs { std.sys.Tty } {
+/// Computes responsive breakpoints from raw `(cols, rows)`.
+/// Invariant: `frame_w <= cols` ALWAYS so box borders and rows NEVER auto-wrap!
+pub fn compute_layout(cols: u64, rows: u64) -> TermLayout {
+    let eff_cols: u64 = if cols < 20 { 20 } else { cols }
+    let eff_rows: u64 = if rows < 6 { 6 } else { rows }
+    let compact: bool = eff_cols < 60
+    let short: bool = eff_rows < 18
+    let frame_w: u64 = if compact {
+        eff_cols
+    } else if eff_cols > 98 {
+        96
+    } else if eff_cols >= 64 {
+        eff_cols - 2
+    } else {
+        eff_cols
+    }
+    let body_w: u64 = if compact {
+        if eff_cols > 2 { eff_cols - 2 } else { eff_cols }
+    } else {
+        if frame_w > 6 { frame_w - 5 } else { 20 }
+    }
+    TermLayout { cols: eff_cols, rows: eff_rows, compact, short, frame_w, body_w }
+}
+
+/// Queries raw visible terminal `(cols, rows)` from stdout (fallback stdin, then 80x24).
+pub fn query_term_size() -> (u64, u64) needs { std.sys.Tty } {
     let out_fd: std.os.Fd = std.os.from_raw(1i32)
     defer { let _ = std.os.into_raw(move out_fd) }
-    let ws_opt: Option<std.sys.Winsize> = try { .Some(std.sys.Tty.winsize(out_fd)?) } catch {
+    let ws_out: Option<std.sys.Winsize> = try { .Some(std.sys.Tty.winsize(out_fd)?) } catch {
         std.sys.IoError { .. } => .None,
     }
-    let cols: u64 = match ws_opt {
-        .Some(ws) if ws.cols >= 50u16 => ws.cols.to_u64(),
-        _ => 84,
+    if ws_out is .Some(ws) && ws.cols >= 20u16 && ws.rows >= 8u16 {
+        return (ws.cols.to_u64(), ws.rows.to_u64())
     }
-    let rows: u64 = match ws_opt {
-        .Some(ws) if ws.rows >= 14u16 => ws.rows.to_u64(),
-        _ => 26,
+    let in_fd: std.os.Fd = std.os.from_raw(0i32)
+    defer { let _ = std.os.into_raw(move in_fd) }
+    let ws_in: Option<std.sys.Winsize> = try { .Some(std.sys.Tty.winsize(in_fd)?) } catch {
+        std.sys.IoError { .. } => .None,
     }
-    let card_w: u64 = if cols > 94 { 92 } else if cols > 62 { cols - 2 } else { 60 }
-    let eff_rows: u64 = if rows > 46 { 46 } else if rows < 16 { 16 } else { rows }
-    (card_w, eff_rows)
+    if ws_in is .Some(ws) && ws.cols >= 20u16 && ws.rows >= 8u16 {
+        return (ws.cols.to_u64(), ws.rows.to_u64())
+    }
+    (80, 24)
+}
+
+/// Queries live `TermLayout` for interactive TUI rendering.
+pub fn tui_layout() -> TermLayout needs { std.sys.Tty } {
+    let (c, r) = query_term_size()
+    compute_layout(c, r)
+}
+
+/// Queries usable width for non-interactive CLI reports (adapts to narrow terminals, defaults to 80 when piped).
+pub fn cli_term_width() -> u64 needs { std.sys.Tty, std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(1) { return 80 }
+    let (c, _) = query_term_size()
+    if c < 36 { 36 } else if c > 100 { 100 } else { c }
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum FrameClear { Reuse, Full }
+
+priv fn clear_if(cond: bool) -> FrameClear { if cond { .Full } else { .Reuse } }
+
+/// Synchronized zero-flicker, zero-ghosting TUI frame builder.
+/// Enforces: `display_width(line) <= layout.cols`, `lines.len() <= layout.rows`,
+/// per-line `\x1b[0m\x1b[K`, lower-screen `\x1b[J`, and no trailing newline on final row.
+pub struct TuiFrame {
+    pub layout: TermLayout,
+    pub color: bool,
+    pub lines: Vec<str>,
+    pub clear_all: bool,
+}
+
+pub fn TuiFrame.begin(layout: TermLayout, color: bool, clear: FrameClear) -> TuiFrame {
+    TuiFrame { layout, color, lines: Vec.with_capacity(layout.rows), clear_all: clear is .Full }
+}
+
+priv fn strip_nl(s: str) -> str {
+    if s.ends_with("\n") { s[0..s.len() - 1].clone() } else { s.clone() }
+}
+
+pub fn TuiFrame.push_raw(mut f: TuiFrame, line: str) {
+    if f.lines.len() >= f.layout.rows { return }
+    f.lines.push(truncate_visible(line, f.layout.cols))
+}
+
+pub fn TuiFrame.top(mut f: TuiFrame, title: str) {
+    let raw: str = if f.layout.compact { rule_top(title, f.layout.frame_w, f.color) }
+        else { card_top(title, f.layout.frame_w, f.color) }
+    f.push_raw(strip_nl(raw))
+}
+
+pub fn TuiFrame.row(mut f: TuiFrame, content: str) {
+    let raw: str = if f.layout.compact { compact_line(content, f.layout.frame_w) }
+        else { card_line(content, f.layout.frame_w, f.color) }
+    f.push_raw(strip_nl(raw))
+}
+
+pub fn TuiFrame.divider(mut f: TuiFrame) {
+    let raw: str = if f.layout.compact { rule_divider(f.layout.frame_w, f.color) }
+        else { card_divider(f.layout.frame_w, f.color) }
+    f.push_raw(strip_nl(raw))
+}
+
+pub fn TuiFrame.bottom(mut f: TuiFrame) {
+    if f.layout.compact {
+        if !f.layout.short { f.push_raw(strip_nl(rule_divider(f.layout.frame_w, f.color))) }
+    } else {
+        f.push_raw(strip_nl(card_bottom(f.layout.frame_w, f.color)))
+    }
+}
+
+pub fn TuiFrame.push_block(mut f: TuiFrame, block: str) {
+    let parts: Vec<str> = block.lines()
+    for p in parts { f.push_raw(p) }
+}
+
+/// Serializes the frame with Synchronized Output (`\x1b[?2026h`..`\x1b[?2026l`), per-line `\x1b[K`,
+/// and lower-screen `\x1b[J` clear. Pure function (100% unit-testable).
+pub fn TuiFrame.render_str(f: TuiFrame) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(f.layout.cols * f.lines.len() + 256)
+    out.push_str("\x1b[?2026h")
+    if f.clear_all { out.push_str("\x1b[2J") }
+    out.push_str("\x1b[H")
+    for i in 0..f.lines.len() {
+        out.push_str(f.lines[i])
+        out.push_str("\x1b[0m\x1b[K")
+        if i + 1 < f.lines.len() { out.push_str("\r\n") }
+    }
+    if f.lines.len() < f.layout.rows {
+        if !f.lines.is_empty() { out.push_str("\r\n") }
+        out.push_str("\x1b[J")
+    }
+    out.push_str("\x1b[?2026l")
+    out.to_str() ?? ""
+}
+
+pub fn TuiFrame.flush(f: TuiFrame) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out_no_sigpipe(f.render_str())?
 }
 
 /// Decoded keyboard event in raw mode.
 @derive(std.Eq, std.Show, Copy)
 pub enum KeyEvent {
-    Up,
-    Down,
-    Left,
-    Right,
-    Enter,
-    Space,
-    Backspace,
-    Esc,
-    CtrlC,
+    Up, Down, Left, Right, PageUp, PageDown, Home, End,
+    Tab, BackTab, Delete, Enter, Space, Backspace, Esc, CtrlC, CtrlU,
     Char { ch: u8 },
     Eof,
 }
 
-/// Reads one keypress packet in raw mode (distinguishes `Esc` from arrow escape sequences cleanly).
-pub fn read_key_raw() -> KeyEvent needs { std.sys.Stdio } {
-    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16)
-    let got: u64 = try { std.sys.Stdio.read_in_max(mut buf, 16)? } catch {
-        std.sys.IoError { .. } => return .Eof,
-    }
-    if got == 0 { return .Eof }
-    let v: [u8] = buf.view_of()
+/// Decoded raw-mode input or live terminal resize event.
+@derive(std.Eq, std.Show, Copy)
+pub enum InputEvent {
+    Key { ev: KeyEvent },
+    Resize,
+}
+
+/// Parses raw bytes from stdin into a `KeyEvent` (pure, unit-tested).
+pub fn decode_key_bytes(v: [u8]) -> KeyEvent {
+    if v.is_empty() { return .Eof }
     let b0: u8 = v[0]
     if b0 == 3u8 { return .CtrlC }
     if b0 == 4u8 { return .Eof }
+    if b0 == 9u8 { return .Tab }
+    if b0 == 21u8 { return .CtrlU }
     if b0 == 13u8 || b0 == 10u8 { return .Enter }
     if b0 == 32u8 { return .Space }
     if b0 == 127u8 || b0 == 8u8 { return .Backspace }
     if b0 == 27u8 {
+        if v.len() == 1 { return .Esc }
         if v.len() >= 3 && (v[1] == '[' || v[1] == 'O') {
-            let code: u8 = v[2]
-            if code == 'A' { return .Up }
-            if code == 'B' { return .Down }
-            if code == 'C' { return .Right }
-            if code == 'D' { return .Left }
+            let b2: u8 = v[2]
+            if b2 == 'A' { return .Up }
+            if b2 == 'B' { return .Down }
+            if b2 == 'C' { return .Right }
+            if b2 == 'D' { return .Left }
+            if b2 == 'H' { return .Home }
+            if b2 == 'F' { return .End }
+            if b2 == 'Z' { return .BackTab }
+            if v[1] == '[' && v.len() >= 4 && v[3] == '~' {
+                if b2 == '1' || b2 == '7' { return .Home }
+                if b2 == '3' { return .Delete }
+                if b2 == '4' || b2 == '8' { return .End }
+                if b2 == '5' { return .PageUp }
+                if b2 == '6' { return .PageDown }
+            }
+            if v[1] == '[' && b2 == '<' && v.len() >= 6 && v[3] == '6' {
+                if v[4] == '4' { return .Up }
+                if v[4] == '5' { return .Down }
+            }
+            return .Char { ch: 0u8 }
         }
         return .Esc
     }
     .Char { ch: b0 }
 }
 
-/// Waits up to `timeout_ns` for a keypress on stdin using kernel `kqueue` (macOS) / `epoll` (Linux).
-/// Returns `.None` on timeout or if stdin cannot be polled (never blocks past `timeout_ns`).
+pub fn read_key_raw() -> KeyEvent needs { std.sys.Stdio } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32)
+    let got: u64 = try { std.sys.Stdio.read_in_max(mut buf, 32)? } catch {
+        std.sys.IoError { .. } => return .Eof,
+    }
+    if got == 0 { return .Eof }
+    decode_key_bytes(buf.view_of())
+}
+
 pub fn read_key_timeout(timeout_ns: u64) -> Option<KeyEvent> needs { std.sys.Stdio, std.sys.Poll } {
     let p_opt: Option<std.sys.Poller> = try { .Some(std.sys.Poll.open()?) } catch {
         std.sys.IoError { .. } => .None,
@@ -103,7 +251,19 @@ pub fn read_key_timeout(timeout_ns: u64) -> Option<KeyEvent> needs { std.sys.Std
     .Some(read_key_raw())
 }
 
-/// Instant non-blocking check whether the user pressed `Esc`, `q`, or `Ctrl-C` to cancel a scan.
+/// Waits for a keypress OR a live terminal resize (200ms kernel poll = 0% CPU).
+pub fn read_input_or_resize(last_cols: u64, last_rows: u64) -> InputEvent needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } {
+    loop {
+        match read_key_timeout(200_000_000u64) {
+            .Some(ev) => return .Key { ev },
+            .None => {
+                let (c, r) = query_term_size()
+                if c != last_cols || r != last_rows { return .Resize }
+            },
+        }
+    }
+}
+
 pub fn poll_cancel_key() -> bool needs { std.sys.Stdio, std.sys.Poll } {
     match read_key_timeout(0u64) {
         .Some(.Esc) | .Some(.CtrlC) | .Some(.Eof) => true,
@@ -112,8 +272,53 @@ pub fn poll_cancel_key() -> bool needs { std.sys.Stdio, std.sys.Poll } {
     }
 }
 
-/// Reads a single trimmed line from stdin (fallback for non-raw / line-buffered prompts).
-/// Drains past 4096 bytes up to `\n` so oversized lines never spill into the next prompt.
+/// Shared list cursor movement helper (`↑/↓`, `j/k`, `PgUp/PgDn`, `Home/End`, `g/G`).
+priv fn move_list_cursor(ev: KeyEvent, count: u64, page_h: u64, mut cursor: u64, mut scroll: u64) -> bool {
+    if count == 0 { return false }
+    match ev {
+        .Up => { cursor = if cursor == 0 { count - 1 } else { cursor - 1 }; true },
+        .Down => { cursor = if cursor + 1 >= count { 0 } else { cursor + 1 }; true },
+        .Char { ch } if ch == 'k' => { cursor = if cursor == 0 { count - 1 } else { cursor - 1 }; true },
+        .Char { ch } if ch == 'j' => { cursor = if cursor + 1 >= count { 0 } else { cursor + 1 }; true },
+        .PageUp => { cursor = if cursor > page_h { cursor - page_h } else { 0 }; true },
+        .PageDown => { cursor = if cursor + page_h < count { cursor + page_h } else { count - 1 }; true },
+        .Home => { cursor = 0; scroll = 0; true },
+        .End => { cursor = count - 1; true },
+        .Char { ch } if ch == 'g' => { cursor = 0; scroll = 0; true },
+        .Char { ch } if ch == 'G' => { cursor = count - 1; true },
+        _ => false,
+    }
+}
+
+/// Shared live `/` filter text input handler across checklists, analyze, and uninstall.
+priv fn handle_filter_key(ev: KeyEvent, mut filter_text: str, mut filtering: bool, mut cursor: u64, mut scroll: u64) {
+    match ev {
+        .Enter => filtering = false,
+        .CtrlU => { filter_text = ""; cursor = 0; scroll = 0 },
+        .Esc | .CtrlC => { filtering = false; filter_text = ""; cursor = 0; scroll = 0 },
+        .Backspace => if !filter_text.is_empty() {
+            filter_text = filter_text[0..filter_text.len() - 1].clone()
+            cursor = 0
+            scroll = 0
+        },
+        .Char { ch } if ch >= 32u8 && ch < 127u8 => if filter_text.len() < 40 {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1)
+            b.push_byte(ch)
+            filter_text.push(b.to_str() ?? "")
+            cursor = 0
+            scroll = 0
+        },
+        _ => (),
+    }
+}
+
+priv fn clamp_list_window(count: u64, page_h: u64, mut cursor: u64, mut scroll: u64) {
+    if count == 0 { cursor = 0; scroll = 0; return }
+    if cursor >= count { cursor = count - 1 }
+    if cursor < scroll { scroll = cursor }
+    if cursor >= scroll + page_h { scroll = cursor + 1 - page_h }
+}
+
 pub fn read_stdin_line() -> Option<str> needs { std.sys.Stdio } {
     let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(128)
     let saw_any: bool = false
@@ -127,14 +332,11 @@ pub fn read_stdin_line() -> Option<str> needs { std.sys.Stdio } {
         saw_any = true
         let b: u8 = one.view_of()[0]
         if b == '\n' { break }
-        if b != '\r' && buf.len() < 4096 {
-            buf.push_byte(b)
-        }
+        if b != '\r' && buf.len() < 4096 { buf.push_byte(b) }
     }
     .Some((buf.to_str() ?? "").trim())
 }
 
-/// Fields for a Blood Crimson rounded summary card (used in non-interactive CLI mode).
 pub struct SummaryCard {
     pub title: str,
     pub headline: str,
@@ -142,95 +344,90 @@ pub struct SummaryCard {
     pub hint: str,
 }
 
-/// Renders the `bowie` outcome-first welcome banner (for `--help` / non-TTY output).
-pub fn render_banner(version: str, color: bool) -> str {
-    let w: u64 = 74
+/// Formats a clean keyboard shortcut hint (`bold key` + `dim action`) without middot clutter.
+priv fn kh(color: bool, key: str, label: str) -> str {
+    "${bold(color, key)} ${dim(color, label)}"
+}
+
+pub fn render_banner_width(version: str, color: bool, w: u64) -> str {
+    let eff_w: u64 = if w < 36 { 36 } else if w > 84 { 84 } else { w }
     let out: str = "\n"
-    out.push(card_top("bowie ${version}", w, color))
-    out.push(card_line(bold(color, "Reclaim gigabytes of disk space & monitor Mac/Linux health"), w, color))
-    out.push(card_line(dim(color, "Safe by default · Trash-first · Zero telemetry · Written in Blood"), w, color))
-    out.push(card_bottom(w, color))
+    if eff_w < 60 {
+        out.push(rule_top("bowie ${version}", eff_w, color))
+        out.push(compact_line(bold(color, "Free disk space and monitor system health"), eff_w))
+        out.push(rule_divider(eff_w, color))
+    } else {
+        out.push(card_top("bowie ${version}", eff_w, color))
+        out.push(card_line(bold(color, "Free disk space and monitor system health"), eff_w, color))
+        out.push(card_bottom(eff_w, color))
+    }
     out.push("\n")
     out
 }
 
-/// Renders a compact Blood Crimson rounded summary card for CLI dry-runs and completions.
-pub fn render_summary_card(card: SummaryCard, color: bool) -> str {
-    let w: u64 = 74
+pub fn render_banner(version: str, color: bool) -> str { render_banner_width(version, color, 74) }
+
+pub fn render_summary_card_width(card: SummaryCard, color: bool, w: u64) -> str {
+    let eff_w: u64 = if w < 36 { 36 } else if w > 84 { 84 } else { w }
     let out: str = "\n"
-    out.push(card_top(card.title, w, color))
-    out.push(card_line(card.headline, w, color))
-    if !card.detail.is_empty() {
-        out.push(card_line(dim(color, card.detail), w, color))
+    if eff_w < 60 {
+        out.push(rule_top(card.title, eff_w, color))
+        out.push(compact_line(card.headline, eff_w))
+        if !card.detail.is_empty() { out.push(compact_line(dim(color, card.detail), eff_w)) }
+        if !card.hint.is_empty() {
+            out.push(rule_divider(eff_w, color))
+            out.push(compact_line(dim(color, card.hint), eff_w))
+        }
+        out.push(rule_divider(eff_w, color))
+    } else {
+        out.push(card_top(card.title, eff_w, color))
+        out.push(card_line(card.headline, eff_w, color))
+        if !card.detail.is_empty() { out.push(card_line(dim(color, card.detail), eff_w, color)) }
+        if !card.hint.is_empty() {
+            out.push(card_divider(eff_w, color))
+            out.push(card_line(dim(color, card.hint), eff_w, color))
+        }
+        out.push(card_bottom(eff_w, color))
     }
-    if !card.hint.is_empty() {
-        out.push(card_divider(w, color))
-        out.push(card_line(dim(color, card.hint), w, color))
-    }
-    out.push(card_bottom(w, color))
     out
 }
 
-/// Renders the `bowie cat` terminal companion.
+pub fn render_summary_card(card: SummaryCard, color: bool) -> str { render_summary_card_width(card, color, 74) }
+
 pub fn render_cat(color: bool) -> str {
     let out: str = "\n"
     out.push(crimson(color, "      /\\_/\\  \n"))
     out.push(crimson(color, "     ( o.o )  "))
     out.push(bold(color, "meow. disk clear, caches fresh, zero blockages.\n"))
     out.push(crimson(color, "      > ^ <   "))
-    out.push(dim(color, "bowie · written in blood · zero GC · zero telemetry\n\n"))
+    out.push(dim(color, "bowie\n\n"))
     out
 }
 
-/// Prompts for explicit confirmation in non-raw CLI mode (defaults to No).
 pub fn confirm_destructive(prompt: str, color: bool) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
     write_out_str("${yellow(color, sanitize_terminal_text(prompt))} [y/N]: ")?
-    let ans: str = match read_stdin_line() {
-        .Some(s) => ascii_lower(s),
-        .None => return false,
-    }
+    let ans: str = match read_stdin_line() { .Some(s) => ascii_lower(s), .None => return false }
     ans == "y" || ans == "yes"
 }
 
-/// Prints a subtle transient scan indicator to stderr when running on a CLI TTY.
 pub fn scan_progress_start(label: str, color: bool) needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_err_bytes(dim(color, "▸ ${label}..."))?
 }
 
-/// Clears the transient scan indicator line on stderr.
 pub fn scan_progress_clear() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_err_bytes("\r\x1b[K")?
 }
 
-/// Draws a compact fallback loading card inside raw mode (prefer `LiveProgress` for streaming HUDs).
-pub fn tui_draw_loading(title: str, detail: str, color: bool) needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
-    let (w, _) = tui_term_size()
-    let out: str = "\x1b[H"
-    out.push(card_top(title, w, color))
-    out.push(card_line("${crimson(color, "⠋")} ${bold(color, detail)}", w, color))
-    out.push(card_line(dim(color, "Read-only scan in progress — nothing is being modified."), w, color))
-    out.push(card_bottom(w, color))
-    out.push("\x1b[J")
-    raw_write(out)?
-}
-
-/// Configuration for initializing a live, zero-flicker streaming progress HUD.
 pub struct ProgressSpec {
     pub title: str,
     pub badge_kind: str = "readonly",
-    pub badge_text: str = "READ-ONLY · 0 FILES MODIFIED",
-    pub counter_label: str = "Found",
-    pub footer: str = "Esc / q cancel scan",
+    pub badge_text: str = "Working",
+    pub counter_label: str = "found",
+    pub footer: str = "Esc stop",
     pub total: u64 = 0,
     pub allow_cancel: bool = true,
 }
 
-/// Real-time streaming progress HUD rendered inside the active raw-mode TUI during scans and actions.
-/// - Animated single-width Braille spinner (`⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏`)
-/// - Live determinate or pulsing progress bar + elapsed clock + cache hit counter
-/// - Rolling last-5 activity feed showing exact items discovered or processed
-/// - Non-blocking `Esc` / `q` / `Ctrl-C` cancellation check between steps
-/// - Zero-overhead no-op (`LiveProgress.silent()`) for CLI / JSON / unit tests!
 pub struct LiveProgress {
     pub enabled: bool = false,
     pub color: bool = true,
@@ -248,55 +445,28 @@ pub struct LiveProgress {
     pub cached_hits: u64 = 0,
     pub started_ns: u64 = 0,
     pub last_draw_ns: u64 = 0,
+    pub last_cols: u64 = 0,
+    pub last_rows: u64 = 0,
     pub frame: u64 = 0,
     pub recent: Vec<str> = [],
     pub allow_cancel: bool = true,
     pub cancelled: bool = false,
 }
 
-/// Returns a disabled no-op `LiveProgress` (used by non-interactive CLI, `--json`, and unit tests).
-pub fn LiveProgress.silent() -> LiveProgress {
-    LiveProgress { enabled: false }
-}
+pub fn LiveProgress.silent() -> LiveProgress { LiveProgress { enabled: false } }
 
-/// Starts a live streaming HUD and immediately renders Frame 0.
-pub fn LiveProgress.start(
-    spec: ProgressSpec,
-    initial_active: str,
-    opts: RenderOpts,
-) -> LiveProgress needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock } {
-    let now: u64 = std.sys.Clock.now()
+pub fn LiveProgress.start(spec: ProgressSpec, initial_active: str, opts: RenderOpts) -> LiveProgress needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock } {
     let p: LiveProgress = LiveProgress {
-        enabled: true,
-        color: opts.color,
-        binary: opts.binary,
-        title: spec.title.clone(),
-        badge_kind: spec.badge_kind.clone(),
-        badge_text: spec.badge_text.clone(),
-        active_item: initial_active.clone(),
-        counter_label: spec.counter_label.clone(),
-        footer: spec.footer.clone(),
-        done: 0,
-        total: spec.total,
-        bytes_acc: 0,
-        items_acc: 0,
-        cached_hits: 0,
-        started_ns: now,
-        last_draw_ns: 0,
-        frame: 0,
-        recent: [],
-        allow_cancel: spec.allow_cancel,
-        cancelled: false,
+        enabled: true, color: opts.color, binary: opts.binary,
+        title: spec.title.clone(), badge_kind: spec.badge_kind.clone(), badge_text: spec.badge_text.clone(),
+        active_item: initial_active.clone(), counter_label: spec.counter_label.clone(), footer: spec.footer.clone(),
+        total: spec.total, started_ns: std.sys.Clock.now(), allow_cancel: spec.allow_cancel,
     }
     p.draw(true)
     p
 }
 
-/// Updates the total expected step count once discovered (e.g., total apps or dirs).
-pub fn LiveProgress.set_total(mut p: LiveProgress, total: u64) {
-    if !p.enabled { return }
-    p.total = total
-}
+pub fn LiveProgress.set_total(mut p: LiveProgress, total: u64) { if p.enabled { p.total = total } }
 
 priv fn spinner_glyph(frame: u64) -> str {
     let glyphs: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
@@ -305,54 +475,34 @@ priv fn spinner_glyph(frame: u64) -> str {
 
 priv fn pulse_bar(frame: u64, width: u64) -> str {
     let w: u64 = if width < 6 { 6 } else { width }
-    let seg: u64 = 5
+    let seg: u64 = if w > 12 { 5 } else { 3 }
     let span: u64 = if w > seg { w - seg } else { 1 }
-    let cycle: u64 = span * 2
-    let step: u64 = frame % cycle
-    let pos: u64 = if step <= span { step } else { cycle - step }
-    let out: str = ""
-    for i in 0..w {
-        if i >= pos && i < pos + seg {
-            out.push("█")
-        } else {
-            out.push("░")
-        }
-    }
-    out
+    let step: u64 = frame % (span * 2)
+    let pos: u64 = if step <= span { step } else { span * 2 - step }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(w * 3)
+    for i in 0..w { out.push_str(if i >= pos && i < pos + seg { "█" } else { "░" }) }
+    out.to_str() ?? ""
 }
 
 priv fn format_elapsed_tenths(elapsed_ns: u64) -> str {
     let tenths: u64 = elapsed_ns / 100_000_000u64
-    let secs: u64 = tenths / 10
-    let rem: u64 = tenths % 10
-    "${secs}.${rem}s"
+    "${tenths / 10}.${tenths % 10}s"
 }
 
-/// Updates the currently active item line, checks for `Esc`/`q` cancellation, and redraws smoothly.
 pub fn LiveProgress.tick_active(mut p: LiveProgress, active: str) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
     if !p.enabled { return }
     p.active_item = active.clone()
     p.frame = std.u64.saturating_add(p.frame, 1)
-    if p.allow_cancel && !p.cancelled {
-        if poll_cancel_key() {
-            p.cancelled = true
-            p.active_item = "Cancelling scan cleanly..."
-            p.draw(true)
-            return
-        }
+    if p.allow_cancel && !p.cancelled && poll_cancel_key() {
+        p.cancelled = true
+        p.active_item = "Cancelling scan cleanly..."
+        p.draw(true)
+        return
     }
     p.draw(false)
 }
 
-/// Records one completed step/wave, appends to the rolling 5-item activity feed, and redraws smoothly.
-pub fn LiveProgress.record(
-    mut p: LiveProgress,
-    step_inc: u64,
-    bytes_delta: u64,
-    items_delta: u64,
-    from_cache: bool,
-    feed_line: str,
-) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
+pub fn LiveProgress.record(mut p: LiveProgress, step_inc: u64, bytes_delta: u64, items_delta: u64, from_cache: bool, feed_line: str) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Poll } {
     if !p.enabled { return }
     p.done = std.u64.saturating_add(p.done, step_inc)
     p.bytes_acc = std.u64.saturating_add(p.bytes_acc, bytes_delta)
@@ -363,104 +513,74 @@ pub fn LiveProgress.record(
         p.recent.push(feed_line.clone())
         if p.recent.len() > 5 {
             let trimmed: Vec<str> = []
-            for i in (p.recent.len() - 5)..p.recent.len() {
-                trimmed.push(p.recent[i].clone())
-            }
+            for i in (p.recent.len() - 5)..p.recent.len() { trimmed.push(p.recent[i].clone()) }
             p.recent = trimmed
         }
     }
-    if p.allow_cancel && !p.cancelled {
-        if poll_cancel_key() {
-            p.cancelled = true
-            p.active_item = "Cancelling scan cleanly..."
-            p.draw(true)
-            return
-        }
+    if p.allow_cancel && !p.cancelled && poll_cancel_key() {
+        p.cancelled = true
+        p.active_item = "Cancelling scan cleanly..."
+        p.draw(true)
+        return
     }
-    let at_end: bool = p.total > 0 && p.done >= p.total
-    p.draw(at_end)
+    p.draw(p.total > 0 && p.done >= p.total)
 }
 
-/// Renders the live HUD frame with `\x1b[H...\x1b[J` (zero full-screen blanking flicker!).
 pub fn LiveProgress.draw(mut p: LiveProgress, force: bool) needs { std.sys.Stdio, std.sys.Tty, std.sys.Clock } {
     if !p.enabled { return }
     let now: u64 = std.sys.Clock.now()
-    if !force && p.last_draw_ns > 0 && now >= p.last_draw_ns && (now - p.last_draw_ns) < 55_000_000u64 {
-        return
-    }
+    if !force && p.last_draw_ns > 0 && now >= p.last_draw_ns && (now - p.last_draw_ns) < 55_000_000u64 { return }
     p.last_draw_ns = now
     let elapsed_s: str = format_elapsed_tenths(if now >= p.started_ns { now - p.started_ns } else { 0 })
     let color: bool = p.color
-    let (w, _) = tui_term_size()
-    let spin: str = crimson(color, spinner_glyph(p.frame))
-    let badge_s: str = if p.badge_kind == "readonly" {
-        pill_readonly(color, p.badge_text)
-    } else if p.badge_kind == "warn" {
-        pill_preview(color, p.badge_text)
-    } else {
-        pill_done(color, p.badge_text)
-    }
-    let cache_part: str = if p.cached_hits > 0 { "  ·  » ${p.cached_hits} cached" } else { "" }
+    let lay: TermLayout = tui_layout()
+    let need_clear: bool = p.last_cols == 0 || lay.cols != p.last_cols || lay.rows != p.last_rows
+    p.last_cols = lay.cols
+    p.last_rows = lay.rows
 
-    let out: str = "\x1b[H"
-    out.push(card_top(p.title, w, color))
-    out.push(card_line("${spin}  ${badge_s}  ${dim(color, "${elapsed_s}${cache_part}")}", w, color))
+    let bar_w: u64 = if lay.cols < 44 { 8 } else if lay.compact { 12 } else { 22 }
+    let status_lbl: str = if p.cancelled { yellow(color, "Stopping...") }
+        else if p.badge_kind == "warn" { yellow(color, bold(color, p.badge_text)) }
+        else { bold(color, p.badge_text) }
+    let cache_part: str = if p.cached_hits > 0 { "  ${p.cached_hits} cached" } else { "" }
 
+    let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(need_clear))
+    fr.top(p.title)
+    fr.row("${crimson(color, spinner_glyph(p.frame))} ${status_lbl}  ${dim(color, "${elapsed_s}${cache_part}")}")
+
+    let summary_tail: str = if p.bytes_acc > 0 {
+        "   ${green(color, bold(color, format_bytes(p.bytes_acc, p.binary)))} ${dim(color, p.counter_label)}"
+    } else if p.items_acc > 0 { "   ${dim(color, "${p.items_acc} ${p.counter_label}")}" } else { "" }
     if p.total > 0 {
         let clamped_done: u64 = if p.done > p.total { p.total } else { p.done }
         let pct: f64 = (clamped_done.to_f64() * 100.0) / p.total.to_f64()
-        let bar: str = crimson(color, render_bar(pct, 22))
-        let pct_s: str = pad_left("${pct.to_u64()}%", 4)
-        let summary_tail: str = if p.bytes_acc > 0 {
-            "  ·  ${p.counter_label} ${green(color, bold(color, format_bytes(p.bytes_acc, p.binary)))}"
-        } else if p.items_acc > 0 {
-            "  ·  ${p.counter_label} ${p.items_acc}"
-        } else {
-            ""
-        }
-        out.push(card_line("${bar} ${bold(color, pct_s)} ${dim(color, "(${clamped_done}/${p.total})")}${summary_tail}", w, color))
+        fr.row("${crimson(color, render_bar(pct, bar_w))} ${bold(color, pad_left("${pct.to_u64()}%", 4))} ${dim(color, "(${clamped_done}/${p.total})")}${summary_tail}")
     } else {
-        let bar: str = crimson(color, pulse_bar(p.frame, 22))
-        let summary_tail: str = if p.bytes_acc > 0 {
-            "  ·  ${p.counter_label} ${green(color, bold(color, format_bytes(p.bytes_acc, p.binary)))}"
-        } else if p.items_acc > 0 {
-            "  ·  ${p.counter_label} ${p.items_acc}"
-        } else {
-            ""
-        }
-        out.push(card_line("${bar} ${dim(color, "${p.done} checked")}${summary_tail}", w, color))
+        fr.row("${crimson(color, pulse_bar(p.frame, bar_w))} ${dim(color, "${p.done}")}${summary_tail}")
     }
 
-    out.push(card_divider(w, color))
-    for i in 0..p.recent.len() {
-        out.push(card_line(dim(color, sanitize_terminal_text(p.recent[i])), w, color))
-    }
-    if !p.active_item.is_empty() {
-        out.push(card_line("${crimson(color, "▸")} ${bold(color, sanitize_terminal_text(p.active_item))}", w, color))
-    }
-    out.push(card_divider(w, color))
-    let hint_line: str = if p.cancelled {
-        yellow(color, "Stopping at safe checkpoint — returning partial results...")
-    } else {
-        dim(color, p.footer)
-    }
-    out.push(card_line(hint_line, w, color))
-    out.push(card_bottom(w, color))
-    out.push("\x1b[J")
-    try { raw_write(out)? } catch {
-        std.sys.IoError { .. } => { p.enabled = false },
-    }
+    fr.divider()
+    let max_feed: u64 = if lay.short { 2 } else if lay.rows < 22 { 3 } else { 5 }
+    let feed_start: u64 = if p.recent.len() > max_feed { p.recent.len() - max_feed } else { 0 }
+    for i in feed_start..p.recent.len() { fr.row(dim(color, sanitize_terminal_text(p.recent[i]))) }
+    if !p.active_item.is_empty() { fr.row("${crimson(color, "▸")} ${sanitize_terminal_text(p.active_item)}") }
+    fr.divider()
+    let hint_line: str = if p.cancelled { yellow(color, "Stopping after current item...") }
+        else if p.allow_cancel { kh(color, "Esc", "stop") }
+        else { dim(color, p.footer) }
+    fr.row(hint_line)
+    fr.bottom()
+    try { fr.flush()? } catch { std.sys.IoError { .. } => { p.enabled = false } }
 }
 
-/// One row inside an interactive paginated checklist (`Clean`, `Purge`, `Installer`, `Optimize`).
 pub struct ChecklistItem {
     pub label: str,
     pub detail: str,
     pub size: u64,
     pub tag: str = "",
+    pub path: str = "",
 }
 
-/// Configuration for an interactive paginated checklist screen.
 pub struct ChecklistSpec {
     pub title: str,
     pub subtitle: str,
@@ -469,9 +589,9 @@ pub struct ChecklistSpec {
     pub destination_note: str,
     pub confirm_verb: str = "Apply",
     pub allow_select_all: bool = true,
+    pub allow_ignore: bool = false,
 }
 
-/// Explicit confirmation modal rendered in raw mode before any mutation executes.
 pub struct ConfirmModalSpec {
     pub title: str,
     pub headline: str,
@@ -482,133 +602,170 @@ pub struct ConfirmModalSpec {
     pub cancel_label: str = "Keep everything",
 }
 
-/// Calm on-demand keyboard shortcuts overlay opened with `?` from any interactive screen.
-pub fn tui_help_modal(color: bool) needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
-    let (w, _) = tui_term_size()
-    let out: str = "\x1b[H"
-    out.push(card_top("bowie · keyboard shortcuts", w, color))
-    out.push(card_line(bold(color, "Navigation"), w, color))
-    out.push(card_line("  ${bold(color, "↑ / ↓")}  or  ${bold(color, "j / k")}      Move selection up or down", w, color))
-    out.push(card_line("  ${bold(color, "Enter")}  or  ${bold(color, "→")}         Open item or drill into folder", w, color))
-    out.push(card_line("  ${bold(color, "Esc")}    or  ${bold(color, "←")}         Go back or cancel active scan", w, color))
-    out.push(card_line("  ${bold(color, "m")}                    Toggle More tools on Home menu", w, color))
-    out.push(card_divider(w, color))
-    out.push(card_line(bold(color, "Lists & Selection"), w, color))
-    out.push(card_line("  ${bold(color, "Space")}                Toggle item on/off in checklists", w, color))
-    out.push(card_line("  ${bold(color, "/")}                    Filter current list live by name", w, color))
-    out.push(card_line("  ${bold(color, "a")} / ${bold(color, "n")}                Select all / deselect all", w, color))
-    out.push(card_line("  ${bold(color, "r")}                    Force fresh rescan from disk", w, color))
-    out.push(card_line("  ${bold(color, "d")}                    Move focused file/folder to Trash (Analyze)", w, color))
-    out.push(card_line("  ${bold(color, "p")}                    Pause or resume live 2s refresh (Status)", w, color))
-    out.push(card_divider(w, color))
-    out.push(card_line(dim(color, "Press any key to close help"), w, color))
-    out.push(card_bottom(w, color))
-    out.push("\x1b[J")
-    raw_write(out)?
-    let _ = read_key_raw()
-}
-
-/// Runs a calm raw-mode confirmation modal with explicit action-named buttons.
-pub fn tui_confirm_modal(spec: ConfirmModalSpec, color: bool) -> bool needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+pub fn tui_help_modal(color: bool) needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
+    let first: bool = true
     loop {
-        let (w, _) = tui_term_size()
-        let out: str = "\x1b[H"
-        out.push(card_top(spec.title, w, color))
-        out.push(card_line("${pill_danger(color, "Confirm")}  ${bold(color, spec.headline)}", w, color))
-        out.push(card_line(dim(color, spec.destination), w, color))
-        if !spec.preview_lines.is_empty() {
-            out.push(card_divider(w, color))
-            for i in 0..spec.preview_lines.len() {
-                out.push(card_line("${dim(color, "•")} ${sanitize_terminal_text(spec.preview_lines[i])}", w, color))
-            }
-            if spec.extra_count > 0 {
-                out.push(card_line(dim(color, "  + ${spec.extra_count} more item(s)"), w, color))
-            }
+        let lay: TermLayout = tui_layout()
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
+        first = false
+        fr.top("Shortcuts")
+        if lay.compact {
+            fr.row("${bold(color, "↑↓/jk")}  Move    ${bold(color, "PgUp/Dn")} Page")
+            fr.row("${bold(color, "Enter")}  Open    ${bold(color, "Esc/←")}   Back")
+            fr.row("${bold(color, "Space")}  Toggle  ${bold(color, "a / n")}   All/None")
+            fr.row("${bold(color, "/")}      Filter  ${bold(color, "Tab")}     Category")
+            fr.row("${bold(color, "s")}      Sort    ${bold(color, "i")}       Ignore")
+            fr.row("${bold(color, "d / h")}  Trash / Dotfiles  ${bold(color, "r")} Rescan")
+            fr.row("${bold(color, "m")}      More    ${bold(color, "p 1 2 5")} Status")
+        } else {
+            fr.row(bold(color, "Navigation"))
+            fr.row("  ${bold(color, "↑/↓  j/k")}         Move selection (${bold(color, "PgUp/Dn")} page, ${bold(color, "g/G")} top/end)")
+            fr.row("  ${bold(color, "Enter  →")}         Open item or folder")
+            fr.row("  ${bold(color, "Esc  ←  Bksp")}     Go back, clear filter, or stop scan")
+            fr.row("  ${bold(color, "m")}                Toggle More tools on Home")
+            fr.divider()
+            fr.row(bold(color, "Lists & Actions"))
+            fr.row("  ${bold(color, "Space  a  n")}      Toggle item, select all, select none")
+            fr.row("  ${bold(color, "/  Tab  s")}        Live search, cycle category, sort Size/Name")
+            fr.row("  ${bold(color, "i")}                Add focused path to ignore list")
+            fr.row("  ${bold(color, "d  h  r")}          Move to Trash, toggle dotfiles, rescan")
+            fr.row("  ${bold(color, "p  1/2/5  c")}      Status pause, 1s/2s/5s interval, compact view")
         }
-        out.push(card_divider(w, color))
-        out.push(card_line(
-            "${green(color, bold(color, "[Enter]"))} ${spec.confirm_label}   ${dim(color, "·")}   ${dim(color, "[Esc] ${spec.cancel_label}")}",
-            w,
-            color,
-        ))
-        out.push(card_bottom(w, color))
-        out.push("\x1b[J")
-        raw_write(out)?
-
-        match read_key_raw() {
-            .Enter => return true,
-            .Char { ch } if ch == 'y' || ch == 'Y' => return true,
-            .Esc | .CtrlC | .Eof => return false,
-            .Char { ch } if ch == 'n' || ch == 'N' || ch == 'q' || ch == 'Q' => return false,
-            _ => (),
+        fr.divider()
+        fr.row(dim(color, "Press any key to close"))
+        fr.bottom()
+        fr.flush()?
+        match read_input_or_resize(lay.cols, lay.rows) {
+            .Resize => { first = true },
+            .Key { .. } => return,
         }
     }
 }
 
-/// Outcome returned from an interactive checklist screen.
+pub fn tui_confirm_modal(spec: ConfirmModalSpec, color: bool) -> bool needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
+    let first: bool = true
+    loop {
+        let lay: TermLayout = tui_layout()
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
+        first = false
+        fr.top(spec.title)
+        fr.row("${pill_danger(color, "Confirm")}  ${bold(color, spec.headline)}")
+        fr.row(dim(color, spec.destination))
+        if !spec.preview_lines.is_empty() {
+            fr.divider()
+            let max_prev: u64 = if lay.short { 3 } else if lay.rows < 22 { 4 } else { 6 }
+            let show_n: u64 = if spec.preview_lines.len() > max_prev { max_prev } else { spec.preview_lines.len() }
+            for i in 0..show_n {
+                let p_fit: str = truncate_middle_path(spec.preview_lines[i], if lay.body_w > 3 { lay.body_w - 3 } else { 16 })
+                fr.row("${dim(color, "•")} ${p_fit}")
+            }
+            let total_extra: u64 = spec.extra_count + (spec.preview_lines.len() - show_n)
+            if total_extra > 0 { fr.row(dim(color, "  + ${total_extra} more item(s)")) }
+        }
+        fr.divider()
+        if lay.compact {
+            fr.row("${green(color, bold(color, "[Enter]"))} ${spec.confirm_label}")
+            fr.row("${dim(color, "[Esc]")} ${dim(color, spec.cancel_label)}")
+        } else {
+            fr.row("${green(color, bold(color, "[Enter]"))} ${spec.confirm_label}    ${dim(color, "[Esc] ${spec.cancel_label}")}")
+        }
+        fr.bottom()
+        fr.flush()?
+        match read_input_or_resize(lay.cols, lay.rows) {
+            .Resize => { first = true },
+            .Key { ev } => match ev {
+                .Enter => return true,
+                .Char { ch } if ch == 'y' || ch == 'Y' => return true,
+                .Esc | .CtrlC | .Eof => return false,
+                .Char { ch } if ch == 'n' || ch == 'N' || ch == 'q' || ch == 'Q' => return false,
+                _ => (),
+            },
+        }
+    }
+}
+
 @derive(std.Eq, std.Show, Copy)
-pub enum ChecklistAction {
-    Proceed,
-    Rescan,
-    Cancel,
-}
+pub enum ChecklistAction { Proceed, Rescan, Cancel }
 
-/// Outcome returned from a scrollable result/inspection screen.
 @derive(std.Eq, std.Show, Copy)
-pub enum ResultAction {
-    Back,
-    Rescan,
-    History,
+pub enum ResultAction { Back, Rescan, History }
+
+pub enum AppPickAction { Picked { app: InstalledApp }, Rescan, Cancel }
+
+priv fn try_inline_ignore(config_dir: str, home: str, raw_path: str) -> Result<(bool, str), str> needs { std.sys.Fs } {
+    if raw_path != raw_path.trim() {
+        return .Err("path has leading or trailing whitespace and cannot be protected safely")
+    }
+    let expected: str = bowie.safety.normalize_lexical_path(raw_path)
+    let norm_res: Result<str, str> = try { .Ok(normalize_ignore_input(raw_path, home)?) } catch {
+        std.sys.IoError { kind, .. } => .Err(kind.message()),
+        IgnoreInputError { reason } => .Err(reason),
+    }
+    let norm: str = match norm_res {
+        .Ok(n) => n,
+        .Err(e) => return .Err(e),
+    }
+    let rules_probe: Vec<str> = [norm.clone()]
+    if norm != expected || (bowie.safety.matches_ignore_rule(raw_path, rules_probe.view_of()) is .None) {
+        return .Err("path cannot be represented losslessly in ignore list")
+    }
+    try { .Ok(ignore_add(config_dir, home, raw_path)?) } catch {
+        std.sys.IoError { kind, .. } => .Err(kind.message()),
+        std.Malformed { .. } => .Err("invalid ignore encoding"),
+        IgnoreInputError { reason } => .Err(reason),
+    }
 }
 
-/// Outcome returned from the interactive application picker.
-pub enum AppPickAction {
-    Picked { app: InstalledApp },
-    Rescan,
-    Cancel,
+priv fn collect_unique_tags(items: [ChecklistItem]) -> Vec<str> {
+    let tags: Vec<str> = []
+    for i in 0..items.len() {
+        let t: str = items[i].tag.trim()
+        if !t.is_empty() && !tags.contains(t) { tags.push(t) }
+    }
+    tags
 }
 
-/// Interactive raw-mode paginated checklist with arrow keys, `Space` toggle, live `/` search filter,
-/// `?` help, `r` rescan, live reclaimable bytes, and action-named confirmation modal.
 pub fn tui_checklist(
     spec: ChecklistSpec,
     items: [ChecklistItem],
     mut selected: Vec<bool>,
     opts: RenderOpts,
-) -> ChecklistAction needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+    config_dir: str,
+    home: str,
+) -> ChecklistAction needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
     if items.is_empty() { return .Cancel }
     let color: bool = opts.color
     let binary: bool = opts.binary
+    let tags: Vec<str> = collect_unique_tags(items)
+    let active_tag_idx: u64 = 0
+    let sort_by_name: bool = false
     let cursor: u64 = 0
     let scroll: u64 = 0
     let notice: str = ""
     let filter_text: str = ""
     let filtering: bool = false
+    let first: bool = true
+    let ignored_flags: Vec<bool> = []
+    for _ in 0..items.len() { ignored_flags.push(false) }
 
     loop {
-        let (w, rows) = tui_term_size()
-        let page_h: u64 = if rows > 13 { rows - 12 } else { 6 }
+        let lay: TermLayout = tui_layout()
+        let chrome: u64 = if lay.compact { if lay.short { 7 } else { 9 } } else { if lay.short { 9 } else { 11 } }
+        let page_h: u64 = if lay.rows > chrome + 2 { lay.rows - chrome } else { 3 }
 
-        // Build filtered index list cleanly.
+        let active_tag: str = if active_tag_idx > 0 && active_tag_idx <= tags.len() { tags[active_tag_idx - 1].clone() } else { "" }
         let visible_idx: Vec<u64> = []
         let q_low: str = ascii_lower(filter_text)
         for i in 0..items.len() {
-            if q_low.is_empty()
-                || ascii_lower(items[i].label).contains(q_low)
-                || ascii_lower(items[i].detail).contains(q_low)
-                || ascii_lower(items[i].tag).contains(q_low)
-            {
+            if !active_tag.is_empty() && items[i].tag != active_tag { continue }
+            if q_low.is_empty() || ascii_lower(items[i].label).contains(q_low) || ascii_lower(items[i].detail).contains(q_low) || ascii_lower(items[i].tag).contains(q_low) {
                 visible_idx.push(i)
             }
         }
-        if !visible_idx.is_empty() {
-            if cursor >= visible_idx.len() { cursor = visible_idx.len() - 1 }
-            if cursor < scroll { scroll = cursor }
-            if cursor >= scroll + page_h { scroll = cursor + 1 - page_h }
-        } else {
-            cursor = 0
-            scroll = 0
+        if sort_by_name && visible_idx.len() > 1 {
+            visible_idx.sort_by { a, b => ascii_lower(items[a].label).cmp(ascii_lower(items[b].label)) }
         }
+        clamp_list_window(visible_idx.len(), page_h, mut cursor, mut scroll)
 
         let sel_count: u64 = 0
         let sel_bytes: u64 = 0
@@ -619,481 +776,295 @@ pub fn tui_checklist(
             }
         }
 
-        let inner_body: u64 = if w > 8 { w - 5 } else { 40 }
-        let out: str = "\x1b[H"
-        out.push(card_top(spec.title, w, color))
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
+        first = false
+        let hdr_extra: str = "${if !active_tag.is_empty() { " — ${active_tag}" } else { "" }}${if sort_by_name { " (A-Z)" } else { "" }}"
+        fr.top("${spec.title}${hdr_extra}")
         let sel_part: str = if sel_bytes > 0 {
-            "${bold(color, "${sel_count}/${items.len()} selected")}  ${dim(color, "·")}  ${green(color, bold(color, format_bytes(sel_bytes, binary)))}"
+            "${bold(color, "${sel_count}/${items.len()} selected")}   ${green(color, bold(color, format_bytes(sel_bytes, binary)))}"
         } else {
             "${bold(color, "${sel_count}/${items.len()} selected")}"
         }
-        out.push(card_line("${pill_preview(color, spec.badge_text)}  ${sel_part}", w, color))
+        let badge_tail: str = if !spec.badge_text.is_empty() { "   ${dim(color, spec.badge_text)}" } else { "" }
+        fr.row("${sel_part}${badge_tail}")
+
         if filtering || !filter_text.is_empty() {
-            let caret: str = if filtering { "▌" } else { "" }
-            out.push(card_line(
-                "${cyan(color, "Filter:")} ${bold(color, filter_text)}${caret}  ${dim(color, "(${visible_idx.len()} of ${items.len()} shown · Esc clear)")}",
-                w,
-                color,
-            ))
-        } else {
-            out.push(card_line(dim(color, spec.subtitle), w, color))
+            fr.row("${cyan(color, "/")} ${bold(color, filter_text)}${if filtering { "▌" } else { "" }}  ${dim(color, "${visible_idx.len()}/${items.len()} shown  Esc clear")}")
+        } else if !lay.short {
+            if tags.len() > 1 && !lay.compact {
+                let pills: str = if active_tag.is_empty() { bold(color, "[All]") } else { dim(color, "All") }
+                for ti in 0..tags.len() {
+                    pills.push(if ti + 1 == active_tag_idx { "  ${cyan(color, bold(color, "[${tags[ti]}]"))}" } else { "  ${dim(color, tags[ti])}" })
+                }
+                fr.row("${pills}  ${dim(color, "(Tab)")}")
+            } else if !spec.subtitle.is_empty() {
+                fr.row(dim(color, spec.subtitle))
+            }
         }
-        out.push(card_divider(w, color))
+        fr.divider()
 
         if visible_idx.is_empty() {
-            out.push(card_line(dim(color, "  No items match '${sanitize_terminal_text(filter_text)}' (press Esc to clear filter)."), w, color))
+            fr.row(dim(color, "No matching items (Esc to reset filters)."))
         } else {
             let end_idx: u64 = if scroll + page_h < visible_idx.len() { scroll + page_h } else { visible_idx.len() }
+            let sz_w: u64 = if lay.compact { 9 } else { 10 }
+            let left_max: u64 = if lay.body_w > sz_w + 8 { lay.body_w - sz_w - 7 } else { 10 }
             for vi in scroll..end_idx {
                 let idx: u64 = visible_idx[vi]
                 let is_cur: bool = vi == cursor
-                let chk: str = if selected[idx] {
-                    if is_cur { "[✓]" } else { green(color, "[✓]") }
-                } else {
-                    if is_cur { "[ ]" } else { dim(color, "[ ]") }
-                }
+                let chk: str = if ignored_flags[idx] { if is_cur { "[×]" } else { dim(color, "[×]") } }
+                    else if selected[idx] { if is_cur { "[✓]" } else { green(color, "[✓]") } }
+                    else { if is_cur { "[ ]" } else { dim(color, "[ ]") } }
                 let sz_s: str = if items[idx].size > 0 { format_bytes(items[idx].size, binary) } else { "" }
-                let left_max: u64 = if inner_body > 22 { inner_body - 18 } else { 24 }
-                let raw_lbl: str = sanitize_terminal_text(items[idx].label)
-                let lbl_fit: str = pad_right(truncate_visible(raw_lbl, left_max), left_max)
-                let sz_pad: str = pad_left(sz_s, 10)
-                let row_plain: str = "${if is_cur { "▸" } else { " " }} ${chk} ${lbl_fit} ${sz_pad}"
-                if is_cur {
-                    let active_plain: str = pad_right(truncate_visible(row_plain, inner_body), inner_body)
-                    out.push(card_line(bg_active(color, active_plain), w, color))
-                } else {
-                    out.push(card_line(row_plain, w, color))
-                }
+                let lbl_fit: str = pad_right(truncate_visible(sanitize_terminal_text(items[idx].label), left_max), left_max)
+                let row_txt: str = "${if is_cur { "▸" } else { " " }} ${chk} ${lbl_fit} ${pad_left(sz_s, sz_w)}"
+                fr.row(if is_cur { bg_active(color, pad_right(truncate_visible(row_txt, lay.body_w), lay.body_w)) } else { row_txt })
             }
         }
 
-        // Focused item detail line
-        out.push(card_divider(w, color))
+        fr.divider()
         if !notice.is_empty() {
-            out.push(card_line(yellow(color, notice), w, color))
+            fr.row(notice)
         } else if !visible_idx.is_empty() {
-            let cur_idx: u64 = visible_idx[cursor]
-            let range_info: str = if visible_idx.len() > page_h {
-                "${cursor + 1}/${visible_idx.len()}  ·  "
+            let pos_s: str = if visible_idx.len() > page_h { "${cursor + 1}/${visible_idx.len()}  " } else { "" }
+            fr.row(dim(color, "${pos_s}${sanitize_terminal_text(items[visible_idx[cursor]].detail)}"))
+        } else {
+            fr.row(dim(color, "Esc to clear filter"))
+        }
+        let hint: str = if filtering {
+            if lay.compact {
+                "${kh(color, "Enter", "apply")}  ${kh(color, "Esc", "clear")}"
             } else {
-                ""
+                "${kh(color, "Bksp", "edit")}  ${kh(color, "Ctrl-U", "clear")}  ${kh(color, "Enter", "apply")}  ${kh(color, "Esc", "reset")}"
             }
-            out.push(card_line(dim(color, "${range_info}${sanitize_terminal_text(items[cur_idx].detail)}"), w, color))
+        } else if lay.compact {
+            let tab_h: str = if tags.len() > 1 { "${kh(color, "Tab", "cat")} " } else { "" }
+            "${kh(color, "Spc", "toggle")} ${tab_h}${kh(color, "/", "find")} ${kh(color, "Enter", "ok")} ${kh(color, "Esc", "back")}"
         } else {
-            out.push(card_line(dim(color, "Press Esc to clear filter"), w, color))
+            let tab_h: str = if tags.len() > 1 { "${kh(color, "Tab", "category")}  " } else { "" }
+            let ign_h: str = if spec.allow_ignore { "${kh(color, "i", "ignore")}  " } else { "" }
+            "${kh(color, "Space", "toggle")}  ${tab_h}${kh(color, "/", "filter")}  ${kh(color, "s", "sort")}  ${ign_h}${kh(color, "Enter", "review")}  ${kh(color, "?", "help")}  ${kh(color, "Esc", "back")}"
         }
-        let keys_hint: str = if filtering {
-            "Type to filter  ·  Backspace edit  ·  Enter apply  ·  Esc clear"
-        } else {
-            "Space toggle  ·  / filter  ·  Enter review  ·  ? help  ·  Esc back"
-        }
-        out.push(card_line(dim(color, keys_hint), w, color))
-        out.push(card_bottom(w, color))
-        out.push("\x1b[J")
-        raw_write(out)?
+        fr.row(hint)
+        fr.bottom()
+        fr.flush()?
         notice = ""
 
-        if filtering {
-            match read_key_raw() {
-                .Enter => filtering = false,
-                .Esc | .CtrlC => {
-                    filtering = false
-                    filter_text = ""
-                    cursor = 0
-                    scroll = 0
-                },
-                .Backspace => {
-                    if !filter_text.is_empty() {
-                        filter_text = filter_text[0..filter_text.len() - 1].clone()
-                        cursor = 0
-                        scroll = 0
-                    }
-                },
-                .Char { ch } if ch >= 32u8 && ch < 127u8 => {
-                    if filter_text.len() < 40 {
-                        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1)
-                        b.push_byte(ch)
-                        filter_text.push(b.to_str() ?? "")
-                        cursor = 0
-                        scroll = 0
-                    }
-                },
-                _ => (),
-            }
-            continue
-        }
-
-        match read_key_raw() {
-            .Up => if !visible_idx.is_empty() {
-                cursor = if cursor == 0 { visible_idx.len() - 1 } else { cursor - 1 }
-            },
-            .Down => if !visible_idx.is_empty() {
-                cursor = if cursor + 1 >= visible_idx.len() { 0 } else { cursor + 1 }
-            },
-            .Char { ch } if ch == 'k' => if !visible_idx.is_empty() {
-                cursor = if cursor == 0 { visible_idx.len() - 1 } else { cursor - 1 }
-            },
-            .Char { ch } if ch == 'j' => if !visible_idx.is_empty() {
-                cursor = if cursor + 1 >= visible_idx.len() { 0 } else { cursor + 1 }
-            },
-            .Char { ch } if ch == '/' => {
-                filtering = true
-            },
-            .Char { ch } if ch == '?' => {
-                tui_help_modal(color)?
-            },
-            .Space => if !visible_idx.is_empty() {
-                let idx: u64 = visible_idx[cursor]
-                selected[idx] = !selected[idx]
-            },
-            .Char { ch } if (ch == 'a' || ch == 'A') && spec.allow_select_all => {
-                for vi in 0..visible_idx.len() {
-                    selected[visible_idx[vi]] = true
-                }
-            },
-            .Char { ch } if ch == 'n' || ch == 'N' => {
-                for vi in 0..visible_idx.len() {
-                    selected[visible_idx[vi]] = false
-                }
-            },
-            .Enter => {
-                if sel_count == 0 {
-                    notice = "Toggle at least one item with Space first (or press Esc to go back)."
+        match read_input_or_resize(lay.cols, lay.rows) {
+            .Resize => { first = true; continue },
+            .Key { ev } => {
+                if filtering {
+                    handle_filter_key(ev, mut filter_text, mut filtering, mut cursor, mut scroll)
                     continue
                 }
-                let previews: Vec<str> = []
-                let extra: u64 = 0
-                for i in 0..items.len() {
-                    if selected[i] {
-                        if previews.len() < 6 {
-                            let sz_part: str = if items[i].size > 0 { " (${format_bytes(items[i].size, binary)})" } else { "" }
-                            previews.push("${items[i].label}${sz_part}")
-                        } else {
-                            extra += 1
+                if move_list_cursor(ev, visible_idx.len(), page_h, mut cursor, mut scroll) { continue }
+                match ev {
+                    .Tab => if tags.len() > 1 { active_tag_idx = (active_tag_idx + 1) % (tags.len() + 1); cursor = 0; scroll = 0 },
+                    .BackTab => if tags.len() > 1 { active_tag_idx = if active_tag_idx == 0 { tags.len() } else { active_tag_idx - 1 }; cursor = 0; scroll = 0 },
+                    .Char { ch } if ch == 's' || ch == 'S' => {
+                        sort_by_name = !sort_by_name; cursor = 0; scroll = 0
+                        notice = cyan(color, if sort_by_name { "Sorted A-Z" } else { "Sorted by size" })
+                    },
+                    .Char { ch } if (ch == 'i' || ch == 'I') && spec.allow_ignore && !visible_idx.is_empty() && !config_dir.is_empty() => {
+                        let idx: u64 = visible_idx[cursor]
+                        if !items[idx].path.is_empty() {
+                            match try_inline_ignore(config_dir, home, items[idx].path) {
+                                .Ok((added, stored)) => {
+                                    selected[idx] = false
+                                    ignored_flags[idx] = true
+                                    notice = if added { green(color, "✓ Protected ${shorten_home(stored, home)} (locked)") }
+                                        else { dim(color, "Already protected (locked)") }
+                                },
+                                .Err(e) => { notice = red(color, "Protect failed: ${e}") },
+                            }
                         }
-                    }
+                    },
+                    .Char { ch } if ch == '/' => { filtering = true },
+                    .Char { ch } if ch == '?' => { tui_help_modal(color)?; first = true },
+                    .Space => if !visible_idx.is_empty() {
+                        let idx: u64 = visible_idx[cursor]
+                        if ignored_flags[idx] {
+                            notice = dim(color, "Protected by ignore list — remove via 'bowie ignore' to select")
+                        } else {
+                            selected[idx] = !selected[idx]
+                        }
+                    },
+                    .Char { ch } if (ch == 'a' || ch == 'A') && spec.allow_select_all => {
+                        for vi in 0..visible_idx.len() {
+                            let idx: u64 = visible_idx[vi]
+                            if !ignored_flags[idx] { selected[idx] = true }
+                        }
+                    },
+                    .Char { ch } if ch == 'n' || ch == 'N' => { for vi in 0..visible_idx.len() { selected[visible_idx[vi]] = false } },
+                    .Enter => {
+                        if sel_count == 0 {
+                            notice = yellow(color, "Toggle at least one item with Space first (or Esc to go back).")
+                            continue
+                        }
+                        let previews: Vec<str> = []
+                        let extra: u64 = 0
+                        for i in 0..items.len() {
+                            if selected[i] {
+                                if previews.len() < 6 {
+                                    let sz_p: str = if items[i].size > 0 { " (${format_bytes(items[i].size, binary)})" } else { "" }
+                                    previews.push("${items[i].label}${sz_p}")
+                                } else { extra += 1 }
+                            }
+                        }
+                        let head: str = if sel_bytes > 0 { "${sel_count} item(s) (${format_bytes(sel_bytes, binary)})" } else { "${sel_count} task(s)" }
+                        let act_lbl: str = if sel_bytes > 0 { "${spec.confirm_verb} ${sel_count} (${format_bytes(sel_bytes, binary)})" } else { "${spec.confirm_verb} ${sel_count} task(s)" }
+                        let ok: bool = tui_confirm_modal(ConfirmModalSpec {
+                            title: spec.confirm_title.clone(), headline: head, destination: spec.destination_note.clone(),
+                            preview_lines: previews, extra_count: extra, confirm_label: act_lbl, cancel_label: "Keep everything",
+                        }, color)?
+                        first = true
+                        if ok { return .Proceed }
+                    },
+                    .Char { ch } if ch == 'r' || ch == 'R' => return .Rescan,
+                    .Esc => if !filter_text.is_empty() || active_tag_idx != 0 { filter_text = ""; active_tag_idx = 0; cursor = 0; scroll = 0 } else { return .Cancel },
+                    .CtrlC | .Eof => return .Cancel,
+                    .Char { ch } if ch == 'q' || ch == 'Q' => return .Cancel,
+                    _ => (),
                 }
-                let head: str = if sel_bytes > 0 {
-                    "${sel_count} item(s) · ${format_bytes(sel_bytes, binary)}"
-                } else {
-                    "${sel_count} task(s)"
-                }
-                let act_lbl: str = if sel_bytes > 0 {
-                    "${spec.confirm_verb} ${sel_count} item(s) (${format_bytes(sel_bytes, binary)})"
-                } else {
-                    "${spec.confirm_verb} ${sel_count} task(s)"
-                }
-                let confirmed: bool = tui_confirm_modal(ConfirmModalSpec {
-                    title: spec.confirm_title.clone(),
-                    headline: head,
-                    destination: spec.destination_note.clone(),
-                    preview_lines: previews,
-                    extra_count: extra,
-                    confirm_label: act_lbl,
-                    cancel_label: "Keep everything",
-                }, color)?
-                if confirmed { return .Proceed }
             },
-            .Char { ch } if ch == 'r' || ch == 'R' => return .Rescan,
-            .Esc => {
-                if !filter_text.is_empty() {
-                    filter_text = ""
-                    cursor = 0
-                    scroll = 0
-                } else {
-                    return .Cancel
-                }
-            },
-            .CtrlC | .Eof => return .Cancel,
-            .Char { ch } if ch == 'q' || ch == 'Q' => return .Cancel,
-            _ => (),
         }
     }
 }
 
-/// One row on a scrollable completion or read-only inspection screen.
-pub struct ResultRow {
-    pub icon: str,
-    pub label: str,
-    pub right: str,
-    pub detail: str,
-}
+pub struct ResultRow { pub icon: str, pub label: str, pub right: str, pub detail: str }
 
-/// Scrollable completion / read-only inspection screen so the user ALWAYS knows
-/// whether anything was deleted, trashed, or only inspected read-only.
 pub struct ResultScreen {
-    pub title: str,
-    pub badge_kind: str,
-    pub badge_text: str,
-    pub headline: str,
-    pub subtext: str,
-    pub footer_note: str,
-    pub rows: Vec<ResultRow>,
-    pub show_history_jump: bool = false,
+    pub title: str, pub badge_kind: str, pub badge_text: str,
+    pub headline: str, pub subtext: str, pub footer_note: str,
+    pub rows: Vec<ResultRow>, pub show_history_jump: bool = false,
 }
 
-/// Displays a full-screen scrollable result or read-only inspection screen in raw mode.
-/// Returns `.Rescan` if the user presses `r`, otherwise `.Back`.
-pub fn tui_result_screen(screen: ResultScreen, color: bool) -> ResultAction needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+pub fn tui_result_screen(screen: ResultScreen, color: bool) -> ResultAction needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
     let cursor: u64 = 0
     let scroll: u64 = 0
+    let first: bool = true
     loop {
-        let (w, term_rows) = tui_term_size()
-        let page_h: u64 = if term_rows > 12 { term_rows - 11 } else { 6 }
-        if !screen.rows.is_empty() {
-            if cursor < scroll { scroll = cursor }
-            if cursor >= scroll + page_h { scroll = cursor + 1 - page_h }
-        }
-        let inner_body: u64 = if w > 8 { w - 5 } else { 40 }
-        let badge_s: str = if screen.badge_kind == "readonly" {
-            pill_readonly(color, screen.badge_text)
-        } else if screen.badge_kind == "warn" {
-            pill_preview(color, screen.badge_text)
-        } else {
-            pill_done(color, screen.badge_text)
-        }
+        let lay: TermLayout = tui_layout()
+        let chrome: u64 = if lay.compact { if lay.short { 8 } else { 10 } } else { if lay.short { 10 } else { 12 } }
+        let page_h: u64 = if lay.rows > chrome + 2 { lay.rows - chrome } else { 3 }
+        clamp_list_window(screen.rows.len(), page_h, mut cursor, mut scroll)
 
-        let out: str = "\x1b[H\x1b[2J"
-        out.push(card_top(screen.title, w, color))
-        out.push(card_line("${badge_s}  ${bold(color, screen.headline)}", w, color))
-        out.push(card_line(dim(color, screen.subtext), w, color))
-        out.push(card_divider(w, color))
+        let head_icon: str = if screen.badge_kind == "readonly" { cyan(color, "●") }
+            else if screen.badge_kind == "warn" { yellow(color, "!") }
+            else { green(color, "✓") }
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
+        first = false
+        fr.top(screen.title)
+        let b_suffix: str = if !screen.badge_text.is_empty() { "  ${dim(color, screen.badge_text)}" } else { "" }
+        fr.row("${head_icon} ${bold(color, screen.headline)}${b_suffix}")
+        if !lay.short && !screen.subtext.is_empty() { fr.row(dim(color, screen.subtext)) }
+        fr.divider()
 
         if screen.rows.is_empty() {
-            out.push(card_line(dim(color, "  Nothing to report — everything is already clean."), w, color))
+            fr.row(dim(color, "Nothing to report — everything is already clean."))
         } else {
             let end_idx: u64 = if scroll + page_h < screen.rows.len() { scroll + page_h } else { screen.rows.len() }
+            let right_w: u64 = if lay.compact { 10 } else { 12 }
+            let left_max: u64 = if lay.body_w > right_w + 6 { lay.body_w - right_w - 5 } else { 12 }
             for i in scroll..end_idx {
                 let is_cur: bool = i == cursor
-                let right_w: u64 = 12
-                let left_max: u64 = if inner_body > right_w + 6 { inner_body - right_w - 5 } else { 20 }
-                let lbl_fit: str = pad_right(truncate_visible(sanitize_terminal_text(screen.rows[i].label), left_max), left_max)
-                let r_pad: str = pad_left(sanitize_terminal_text(screen.rows[i].right), right_w)
-                let line_txt: str = "${if is_cur { "▸" } else { " " }} ${screen.rows[i].icon} ${lbl_fit} ${r_pad}"
-                if is_cur {
-                    out.push(card_line(bg_active(color, pad_right(truncate_visible(line_txt, inner_body), inner_body)), w, color))
-                } else {
-                    out.push(card_line(line_txt, w, color))
-                }
+                let lbl: str = pad_right(truncate_visible(sanitize_terminal_text(screen.rows[i].label), left_max), left_max)
+                let r_pad: str = pad_left(truncate_visible(sanitize_terminal_text(screen.rows[i].right), right_w), right_w)
+                let line_txt: str = "${if is_cur { "▸" } else { " " }} ${screen.rows[i].icon} ${lbl} ${r_pad}"
+                fr.row(if is_cur { bg_active(color, pad_right(truncate_visible(line_txt, lay.body_w), lay.body_w)) } else { line_txt })
             }
             if !screen.rows[cursor].detail.is_empty() {
-                out.push(card_divider(w, color))
-                out.push(card_line(dim(color, sanitize_terminal_text(screen.rows[cursor].detail)), w, color))
+                fr.divider()
+                let pos_s: str = if screen.rows.len() > page_h { "${cursor + 1}/${screen.rows.len()}  " } else { "" }
+                fr.row(dim(color, "${pos_s}${sanitize_terminal_text(screen.rows[cursor].detail)}"))
             }
         }
-        out.push(card_divider(w, color))
-        out.push(card_line(dim(color, screen.footer_note), w, color))
-        let h_part: str = if screen.show_history_jump { "h audit log  ·  " } else { "" }
-        let nav: str = if screen.rows.len() > 1 {
-            "↑/↓ scroll  ·  ${h_part}r rescan  ·  Enter / Esc / q back"
+        fr.divider()
+        if !lay.short && !screen.footer_note.is_empty() { fr.row(dim(color, screen.footer_note)) }
+        let h_part: str = if screen.show_history_jump { "${kh(color, "h", "history")}  " } else { "" }
+        let nav: str = if lay.compact {
+            "${h_part}${kh(color, "r", "rescan")}  ${kh(color, "Esc", "back")}"
         } else {
-            "${h_part}r rescan  ·  Enter / Esc / q back"
+            "${kh(color, "↑↓", "scroll")}  ${h_part}${kh(color, "r", "rescan")}  ${kh(color, "?", "help")}  ${kh(color, "Esc", "back")}"
         }
-        out.push(card_line(dim(color, nav), w, color))
-        out.push(card_bottom(w, color))
-        raw_write(out)?
+        fr.row(nav)
+        fr.bottom()
+        fr.flush()?
 
-        match read_key_raw() {
-            .Up => if !screen.rows.is_empty() {
-                cursor = if cursor == 0 { screen.rows.len() - 1 } else { cursor - 1 }
+        match read_input_or_resize(lay.cols, lay.rows) {
+            .Resize => { first = true },
+            .Key { ev } => {
+                if move_list_cursor(ev, screen.rows.len(), page_h, mut cursor, mut scroll) { continue }
+                match ev {
+                    .Char { ch } if ch == '?' => { tui_help_modal(color)?; first = true },
+                    .Char { ch } if (ch == 'h' || ch == 'H') && screen.show_history_jump => return .History,
+                    .Char { ch } if ch == 'r' || ch == 'R' => return .Rescan,
+                    .Enter | .Esc | .CtrlC | .Eof => return .Back,
+                    .Char { ch } if ch == 'q' || ch == 'Q' => return .Back,
+                    _ => (),
+                }
             },
-            .Down => if !screen.rows.is_empty() {
-                cursor = if cursor + 1 >= screen.rows.len() { 0 } else { cursor + 1 }
-            },
-            .Char { ch } if ch == 'k' => if !screen.rows.is_empty() {
-                cursor = if cursor == 0 { screen.rows.len() - 1 } else { cursor - 1 }
-            },
-            .Char { ch } if ch == 'j' => if !screen.rows.is_empty() {
-                cursor = if cursor + 1 >= screen.rows.len() { 0 } else { cursor + 1 }
-            },
-            .Char { ch } if (ch == 'h' || ch == 'H') && screen.show_history_jump => return .History,
-            .Char { ch } if ch == 'r' || ch == 'R' => return .Rescan,
-            .Enter | .Esc | .CtrlC | .Eof => return .Back,
-            .Char { ch } if ch == 'q' || ch == 'Q' => return .Back,
-            _ => (),
         }
     }
 }
 
-priv struct MenuItem {
-    key: str,
-    cmd: str,
-    title: str,
-    outcome: str,
-    explain: str,
-}
+priv struct MenuItem { key: str, cmd: str, title: str, outcome: str, explain: str }
 
 priv fn primary_menu_items() -> Vec<MenuItem> {
     let is_mac: bool = std.os.target() is .MacOs
-    if is_mac {
-        return [
-            MenuItem {
-                key: "1",
-                cmd: "clean",
-                title: "Clean",
-                outcome: "Free up system, dev & browser caches",
-                explain: "Scans caches first — review & pick items before anything is removed.",
-            },
-            MenuItem {
-                key: "2",
-                cmd: "purge",
-                title: "Purge",
-                outcome: "Remove stale build & dependency folders",
-                explain: "Finds old node_modules, target & .venv (skips git-tracked & secrets).",
-            },
-            MenuItem {
-                key: "3",
-                cmd: "analyze",
-                title: "Analyze",
-                outcome: "Explore what is taking up disk space",
-                explain: "Pick any folder to inspect size bars and move large clutter to Trash.",
-            },
-            MenuItem {
-                key: "4",
-                cmd: "uninstall",
-                title: "Uninstall",
-                outcome: "Remove apps and their leftover files",
-                explain: "Pick a Mac app to review its bundle and caches before moving to Trash.",
-            },
-            MenuItem {
-                key: "5",
-                cmd: "status",
-                title: "Status",
-                outcome: "Live CPU, memory, disk & battery monitor",
-                explain: "Auto-refreshes every 2 seconds (press p to pause, r to refresh).",
-            },
-        ]
-    }
-    [
-        MenuItem {
-            key: "1",
-            cmd: "clean",
-            title: "Clean",
-            outcome: "Free up system, dev & browser caches",
-            explain: "Scans caches first — review & pick items before anything is removed.",
-        },
-        MenuItem {
-            key: "2",
-            cmd: "purge",
-            title: "Purge",
-            outcome: "Remove stale build & dependency folders",
-            explain: "Finds old node_modules, target & .venv (skips git-tracked & secrets).",
-        },
-        MenuItem {
-            key: "3",
-            cmd: "analyze",
-            title: "Analyze",
-            outcome: "Explore what is taking up disk space",
-            explain: "Pick any folder to inspect size bars and move large clutter to Trash.",
-        },
-        MenuItem {
-            key: "4",
-            cmd: "status",
-            title: "Status",
-            outcome: "Live CPU, memory, disk & temp monitor",
-            explain: "Auto-refreshes every 2 seconds (press p to pause, r to refresh).",
-        },
+    let out: Vec<MenuItem> = [
+        MenuItem { key: "1", cmd: "clean", title: "Clean", outcome: "Free up system, dev & browser caches", explain: "Scans caches first — review & pick items before anything is removed." },
+        MenuItem { key: "2", cmd: "purge", title: "Purge", outcome: "Remove stale build & dependency folders", explain: "Finds old node_modules, target & .venv (skips git-tracked & secrets)." },
+        MenuItem { key: "3", cmd: "analyze", title: "Analyze", outcome: "Explore what is taking up disk space", explain: "Pick any folder to inspect size bars and move large clutter to Trash." },
     ]
+    if is_mac {
+        out.push(MenuItem { key: "4", cmd: "uninstall", title: "Uninstall", outcome: "Remove apps and their leftover files", explain: "Pick a Mac app to review its bundle and caches before moving to Trash." })
+    }
+    out.push(MenuItem {
+        key: if is_mac { "5" } else { "4" },
+        cmd: "status",
+        title: "Status",
+        outcome: if is_mac { "Live CPU, memory, disk & battery monitor" } else { "Live CPU, memory, disk & temp monitor" },
+        explain: "Live sparklines & health score (p pause, 1/2/5s rate, r refresh).",
+    })
+    out
 }
 
 priv fn more_menu_items() -> Vec<MenuItem> {
     let is_mac: bool = std.os.target() is .MacOs
-    if is_mac {
-        return [
-            MenuItem {
-                key: "1",
-                cmd: "installer",
-                title: "Installers",
-                outcome: "Move leftover .dmg, .pkg & .iso to Trash",
-                explain: "Checks Downloads & Desktop; moves checked installers safely to Trash.",
-            },
-            MenuItem {
-                key: "2",
-                cmd: "slim",
-                title: "Fat Apps",
-                outcome: "Measure wasted Intel slices in Mac apps",
-                explain: "Read-only Mach-O check of /Applications — modifies 0 files.",
-            },
-            MenuItem {
-                key: "3",
-                cmd: "optimize",
-                title: "Optimize",
-                outcome: "Flush DNS & QuickLook thumbnail caches",
-                explain: "Runs only the safe OS cache refreshes you confirm.",
-            },
-            MenuItem {
-                key: "4",
-                cmd: "history",
-                title: "History",
-                outcome: "Review past cleanup & trash log",
-                explain: "Read-only 0600 audit log of every file bowie cleaned or trashed.",
-            },
-            MenuItem {
-                key: "5",
-                cmd: "config",
-                title: "Settings",
-                outcome: "Tune purge age, units & audit logging",
-                explain: "Change SI/IEC units, purge age threshold, and audit log toggle.",
-            },
-        ]
-    }
-    [
-        MenuItem {
-            key: "1",
-            cmd: "installer",
-            title: "Installers",
-            outcome: "Move leftover .deb, .rpm & .iso to Trash",
-            explain: "Checks Downloads & Desktop; moves checked installers safely to Trash.",
-        },
-        MenuItem {
-            key: "2",
-            cmd: "optimize",
-            title: "Optimize",
-            outcome: "Flush DNS & rebuild font cache",
-            explain: "Runs only the safe OS cache refreshes you confirm.",
-        },
-        MenuItem {
-            key: "3",
-            cmd: "history",
-            title: "History",
-            outcome: "Review past cleanup & trash log",
-            explain: "Read-only 0600 audit log of every file bowie cleaned or trashed.",
-        },
-        MenuItem {
-            key: "4",
-            cmd: "config",
-            title: "Settings",
-            outcome: "Tune purge age, units & audit logging",
-            explain: "Change SI/IEC units, purge age threshold, and audit log toggle.",
-        },
+    let raw: Vec<(str, str, str, str)> = [
+        ("installer", "Installers", if is_mac { "Move leftover .dmg, .pkg & .iso to Trash" } else { "Move leftover .deb, .rpm & .iso to Trash" }, "Checks Downloads & Desktop; moves checked installers safely to Trash."),
     ]
+    if is_mac {
+        raw.push(("slim", "Fat Apps", "Measure unused Intel slices in Mac apps", "Inspect /Applications for universal binaries without modifying any app."))
+    }
+    raw.push(("optimize", "Optimize", if is_mac { "Flush DNS & QuickLook thumbnail caches" } else { "Flush DNS & rebuild font cache" }, "Runs only the OS cache refreshes you confirm."))
+    raw.push(("ignore", "Ignored", "View & edit protected paths", "Paths listed here are skipped by clean, purge, and analyze."))
+    raw.push(("history", "History", "View past cleanup & trash runs", "See what bowie removed or moved to Trash in previous runs."))
+    raw.push(("config", "Settings", "Purge age, size units & log settings", "Change SI/IEC units, purge age threshold, and history logging."))
+
+    let out: Vec<MenuItem> = []
+    for i in 0..raw.len() {
+        let (cmd, title, outcome, explain) = raw[i]
+        out.push(MenuItem {
+            key: "${i + 1}",
+            cmd: cmd.clone(),
+            title: title.clone(),
+            outcome: outcome.clone(),
+            explain: explain.clone(),
+        })
+    }
+    out
 }
 
-/// Computes an optional live right-hand metric for Home menu rows from in-session discoveries.
-/// Returns `""` when not yet scanned so the home menu stays clean and free of tag clutter.
 priv fn home_row_live_metric(cmd: str, sess: SessionCache, binary: bool) -> str {
-    if cmd == "clean" {
-        if sess.clean_plan is .Some(p) {
-            return format_bytes(p.total_size, binary)
-        }
-    } else if cmd == "purge" {
-        if sess.purge_plan is .Some(p) {
-            return format_bytes(p.total_size, binary)
-        }
-    } else if cmd == "slim" {
-        if sess.slim_report is .Some(r) {
-            return format_bytes(r.total_reclaimable_bytes, binary)
-        }
-    } else if cmd == "uninstall" {
-        if sess.installed_apps is .Some(a) {
-            return "${a.len()} apps"
-        }
-    }
+    if cmd == "clean" { if sess.clean_plan is .Some(p) { return format_bytes(p.total_size, binary) } }
+    else if cmd == "purge" { if sess.purge_plan is .Some(p) { return format_bytes(p.total_size, binary) } }
+    else if cmd == "slim" { if sess.slim_report is .Some(r) { return format_bytes(r.total_reclaimable_bytes, binary) } }
+    else if cmd == "uninstall" { if sess.installed_apps is .Some(a) { return "${a.len()} apps" } }
     ""
 }
 
-/// Calm, open, OS-aware 2-tier Home screen (5 primary workflows + `m` More tools + `?` Help).
-/// Shows free disk space, live session totals, and zero decorative tag clutter.
 pub fn tui_home_menu(
     version: str,
     opts: RenderOpts,
@@ -1101,256 +1072,253 @@ pub fn tui_home_menu(
     free_disk_bytes: Option<u64>,
     mut cursor_ref: u64,
     mut show_more: bool,
-) -> Option<str> needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+) -> Option<str> needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
     let color: bool = opts.color
     let binary: bool = opts.binary
+    let first: bool = true
 
     loop {
         let items: Vec<MenuItem> = if show_more { more_menu_items() } else { primary_menu_items() }
         let cursor: u64 = if cursor_ref < items.len() { cursor_ref } else { 0 }
-        let (w, _) = tui_term_size()
-        let content_w: u64 = if w > 6 { w - 4 } else { 52 }
+        let lay: TermLayout = tui_layout()
+        let content_w: u64 = if lay.compact { lay.body_w } else if lay.frame_w > 4 { lay.frame_w - 2 } else { 52 }
 
         let free_part: str = match free_disk_bytes {
             .Some(fb) if fb > 0 => "${green(color, bold(color, format_bytes(fb, binary)))} free",
             _ => "",
         }
-        let status_part: str = if sess.actions_completed > 0 {
+        let session_part: str = if sess.actions_completed > 0 {
             if sess.session_bytes_freed > 0 {
-                "${green(color, "✓")} ${sanitize_terminal_text(sess.last_activity)} · ${format_bytes(sess.session_bytes_freed, binary)} freed"
+                "${green(color, "✓")} ${sanitize_terminal_text(sess.last_activity)} (${format_bytes(sess.session_bytes_freed, binary)} freed)"
             } else {
                 "${green(color, "✓")} ${sanitize_terminal_text(sess.last_activity)}"
             }
-        } else if sess.disk.data.dirs.len() > 0 || sess.disk.data.apps.len() > 0 {
-            dim(color, "warm cache ready")
         } else {
-            dim(color, "safe by default · zero telemetry")
-        }
-        let sub_line: str = if !free_part.is_empty() {
-            "${free_part}  ${dim(color, "·")}  ${status_part}"
-        } else {
-            status_part
+            ""
         }
 
-        let out: str = "\x1b[H\n"
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
+        first = false
+        let pad_l: str = if lay.compact { " " } else { "  " }
+        if !lay.short { fr.push_raw("") }
         if show_more {
-            out.push("  ${crimson(color, "bowie")} ${dim(color, "›")} ${bold(color, "More tools")}\n")
+            fr.push_raw("${pad_l}${crimson(color, "bowie")}  ${bold(color, "More tools")}   ${free_part}")
         } else {
-            out.push("  ${crimson(color, "bowie")} ${dim(color, version)}   ${dim(color, "Free disk space & watch system health")}\n")
+            fr.push_raw("${pad_l}${crimson(color, "bowie")} ${dim(color, version)}   ${free_part}")
         }
-        out.push("  ${truncate_visible(sub_line, content_w)}\n\n")
+        if !session_part.is_empty() {
+            fr.push_raw("${pad_l}${truncate_visible(session_part, content_w)}")
+        }
+        if !lay.short { fr.push_raw("") }
 
         for i in 0..items.len() {
             let is_cur: bool = i == cursor
             let metric: str = home_row_live_metric(items[i].cmd, sess, binary)
-            let metric_col: str = pad_left(metric, 10)
-            let name_col: str = pad_right(items[i].title, 12)
-            let desc_max: u64 = if content_w > 32 { content_w - 31 } else { 18 }
-            let desc_fit: str = pad_right(truncate_visible(items[i].outcome, desc_max), desc_max)
-            if is_cur {
-                let row: str = " ▸ ${items[i].key}. ${name_col} ${desc_fit} ${metric_col} "
-                out.push("  ${bg_active(color, pad_right(truncate_visible(row, content_w), content_w))}\n")
-            } else {
-                let key_s: str = dim(color, "${items[i].key}.")
-                let metric_styled: str = if !metric.is_empty() {
-                    green(color, bold(color, metric_col))
+            if lay.compact {
+                let m_w: u64 = if metric.is_empty() { 0 } else { 9 }
+                let show_d: bool = content_w >= 42
+                let d_max: u64 = if content_w > m_w + 19 { content_w - m_w - 18 } else { 10 }
+                let nm_pad: str = pad_right(items[i].title, 10)
+                let mf: str = if m_w > 0 { " ${pad_left(metric, 8)}" } else { "" }
+                if is_cur {
+                    let row: str = if show_d { "▸ ${items[i].key}. ${nm_pad} ${pad_right(truncate_visible(items[i].outcome, d_max), d_max)}${mf}" }
+                        else { "▸ ${items[i].key}. ${nm_pad}${mf}" }
+                    fr.push_raw("${pad_l}${bg_active(color, pad_right(truncate_visible(row, content_w), content_w))}")
                 } else {
-                    metric_col
+                    let ms: str = if m_w > 0 { " ${green(color, bold(color, pad_left(metric, 8)))}" } else { "" }
+                    let df: str = if show_d { " ${dim(color, pad_right(truncate_visible(items[i].outcome, d_max), d_max))}" } else { "" }
+                    fr.push_raw("${pad_l}  ${dim(color, "${items[i].key}.")} ${bold(color, nm_pad)}${df}${ms}")
                 }
-                out.push("     ${key_s} ${bold(color, name_col)} ${dim(color, desc_fit)} ${metric_styled}\n")
+            } else {
+                let metric_col: str = pad_left(metric, 10)
+                let name_col: str = pad_right(items[i].title, 12)
+                let desc_max: u64 = if content_w > 32 { content_w - 31 } else { 18 }
+                let desc_fit: str = pad_right(truncate_visible(items[i].outcome, desc_max), desc_max)
+                if is_cur {
+                    let row: str = " ▸ ${items[i].key}. ${name_col} ${desc_fit} ${metric_col} "
+                    fr.push_raw("${pad_l}${bg_active(color, pad_right(truncate_visible(row, content_w), content_w))}")
+                } else {
+                    let ms: str = if !metric.is_empty() { green(color, bold(color, metric_col)) } else { metric_col }
+                    fr.push_raw("${pad_l}   ${dim(color, "${items[i].key}.")} ${bold(color, name_col)} ${dim(color, desc_fit)} ${ms}")
+                }
             }
         }
 
-        out.push("\n")
-        out.push("  ${dim(color, truncate_visible(items[cursor].explain, content_w))}\n\n")
-        let footer: str = if show_more {
-            "↑/↓ move  ·  Enter open  ·  Esc main menu  ·  ? help  ·  q quit"
+        if !lay.short { fr.push_raw("") }
+        fr.push_raw("${pad_l}${dim(color, truncate_visible(items[cursor].explain, content_w))}")
+        if !lay.short { fr.push_raw("") }
+        let footer: str = if lay.compact {
+            if show_more {
+                "${kh(color, "↑↓", "move")} ${kh(color, "Enter", "open")} ${kh(color, "Esc", "back")} ${kh(color, "q", "quit")}"
+            } else {
+                "${kh(color, "↑↓", "move")} ${kh(color, "Enter", "open")} ${kh(color, "m", "more")} ${kh(color, "q", "quit")}"
+            }
+        } else if show_more {
+            "${kh(color, "↑↓", "move")}  ${kh(color, "Enter", "open")}  ${kh(color, "Esc", "back")}  ${kh(color, "?", "help")}  ${kh(color, "q", "quit")}"
         } else {
-            "↑/↓ move  ·  Enter open  ·  m more tools  ·  ? help  ·  q quit"
+            "${kh(color, "↑↓", "move")}  ${kh(color, "Enter", "open")}  ${kh(color, "m", "more")}  ${kh(color, "?", "help")}  ${kh(color, "q", "quit")}"
         }
-        out.push("  ${dim(color, truncate_visible(footer, content_w))}\n")
-        out.push("\x1b[J")
-        raw_write(out)?
+        fr.push_raw("${pad_l}${truncate_visible(footer, content_w)}")
+        fr.flush()?
 
-        match read_key_raw() {
-            .Up => cursor_ref = if cursor == 0 { items.len() - 1 } else { cursor - 1 },
-            .Down => cursor_ref = if cursor + 1 >= items.len() { 0 } else { cursor + 1 },
-            .Char { ch } if ch == 'k' => cursor_ref = if cursor == 0 { items.len() - 1 } else { cursor - 1 },
-            .Char { ch } if ch == 'j' => cursor_ref = if cursor + 1 >= items.len() { 0 } else { cursor + 1 },
-            .Char { ch } if ch == 'm' || ch == 'M' => {
-                show_more = !show_more
-                cursor_ref = 0
+        match read_input_or_resize(lay.cols, lay.rows) {
+            .Resize => { first = true },
+            .Key { ev } => match ev {
+                .Up => cursor_ref = if cursor == 0 { items.len() - 1 } else { cursor - 1 },
+                .Down => cursor_ref = if cursor + 1 >= items.len() { 0 } else { cursor + 1 },
+                .Char { ch } if ch == 'k' => cursor_ref = if cursor == 0 { items.len() - 1 } else { cursor - 1 },
+                .Char { ch } if ch == 'j' => cursor_ref = if cursor + 1 >= items.len() { 0 } else { cursor + 1 },
+                .Home => cursor_ref = 0,
+                .End => cursor_ref = items.len() - 1,
+                .Char { ch } if ch == 'm' || ch == 'M' => { show_more = !show_more; cursor_ref = 0 },
+                .Char { ch } if ch == '?' => { tui_help_modal(color)?; first = true },
+                .Enter | .Right => { cursor_ref = cursor; return .Some(items[cursor].cmd.clone()) },
+                .Left | .Backspace => if show_more { show_more = false; cursor_ref = 0 },
+                .Esc => if show_more { show_more = false; cursor_ref = 0 } else { return .None },
+                .CtrlC | .Eof => return .None,
+                .Char { ch } if ch == 'q' || ch == 'Q' => return .None,
+                .Char { ch } if ch >= '1' && ch <= '9' => {
+                    let idx: u64 = (ch - '1').to_u64()
+                    if idx < items.len() { cursor_ref = idx; return .Some(items[idx].cmd.clone()) }
+                },
+                _ => (),
             },
-            .Char { ch } if ch == '?' => {
-                tui_help_modal(color)?
-            },
-            .Enter | .Right => {
-                cursor_ref = cursor
-                return .Some(items[cursor].cmd.clone())
-            },
-            .Left | .Backspace => {
-                if show_more {
-                    show_more = false
-                    cursor_ref = 0
-                }
-            },
-            .Esc => {
-                if show_more {
-                    show_more = false
-                    cursor_ref = 0
-                } else {
-                    return .None
-                }
-            },
-            .CtrlC | .Eof => return .None,
-            .Char { ch } if ch == 'q' || ch == 'Q' => return .None,
-            .Char { ch } if ch >= '1' && ch <= '9' => {
-                let idx: u64 = (ch - '1').to_u64()
-                if idx < items.len() {
-                    cursor_ref = idx
-                    return .Some(items[idx].cmd.clone())
-                }
-            },
-            _ => (),
         }
     }
 }
 
-priv struct AnalyzeLocation {
-    label: str,
-    path: str,
-    cached_bytes: Option<u64>,
-}
+priv struct AnalyzeLocation { label: str, path: str, cached_bytes: Option<u64> }
 
-/// Instant (0 ms) Mole-style location overview for `bowie analyze` — lets you pick Home,
-/// Library, Downloads, Projects, or Applications directly instead of forcing a full Home scan!
+/// Instant (0 ms) location overview for `bowie analyze` — responsive from 34-col mobile SSH to wide desktop!
 priv fn tui_pick_analyze_location(
     home: str,
     opts: RenderOpts,
+    use_cache: bool,
     mut sess: SessionCache,
-) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process } fails { std.sys.IoError } {
+) -> Option<str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Poll } fails { std.sys.IoError } {
     let color: bool = opts.color
     let binary: bool = opts.binary
-    let is_mac: bool = std.os.target() is .MacOs
     let now_s: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
-    let free_opt: Option<u64> = quick_free_disk_bytes()
+    let free_opt: Option<u64> = session_free_disk_bytes(mut sess)
 
     let candidates: Vec<(str, str)> = [
         ("Home", home.clone()),
         ("Downloads", std.path.join(home, "Downloads")),
         ("Documents", std.path.join(home, "Documents")),
     ]
-    if is_mac {
+    if std.os.target() is .MacOs {
         candidates.push(("Library", std.path.join(home, "Library")))
         candidates.push(("Applications", "/Applications"))
     }
     let dev_dirs: [str; 5] = ["Projects", "Code", "oss", "Developer", "dev"]
-    for i in 0..dev_dirs.len() {
-        candidates.push((dev_dirs[i].clone(), std.path.join(home, dev_dirs[i])))
-    }
+    for i in 0..dev_dirs.len() { candidates.push((dev_dirs[i].clone(), std.path.join(home, dev_dirs[i]))) }
 
     let locs: Vec<AnalyzeLocation> = []
     for (lbl, p) in candidates {
         let norm_p: str = bowie.safety.normalize_lexical_path(p)
-        let st_opt: Option<std.sys.Stat> = (try std.sys.Fs.stat(norm_p)).ok()
-        let Some(st) = st_opt else { continue }
+        let Some(st) = (try std.sys.Fs.stat(norm_p)).ok() else { continue }
         if !(st.kind is .Dir) { continue }
-        let cbytes: Option<u64> = match cache_lookup_dir(mut sess.disk, norm_p, st.modified.ns, now_s, DIR_CACHE_TTL_ANALYZE_SECS) {
-            .Some(hit) => .Some(hit.bytes),
-            .None => .None,
+        let cbytes: Option<u64> = if use_cache {
+            match cache_lookup_dir(mut sess.disk, norm_p, st.modified.ns, now_s, DIR_CACHE_TTL_ANALYZE_SECS) {
+                .Some(hit) => .Some(hit.bytes),
+                .None => .None,
+            }
+        } else {
+            .None
         }
         locs.push(AnalyzeLocation { label: lbl.clone(), path: norm_p, cached_bytes: cbytes })
     }
     if locs.is_empty() { return .Some(home.clone()) }
 
     let cursor: u64 = 0
+    let scroll: u64 = 0
+    let first: bool = true
     loop {
-        let (w, _) = tui_term_size()
-        let inner_body: u64 = if w > 8 { w - 5 } else { 44 }
+        let lay: TermLayout = tui_layout()
+        let chrome: u64 = if lay.compact { if lay.short { 5 } else { 7 } } else { if lay.short { 7 } else { 9 } }
+        let page_h: u64 = if lay.rows > chrome + 2 { lay.rows - chrome } else { 3 }
+        clamp_list_window(locs.len(), page_h, mut cursor, mut scroll)
+
         let free_hdr: str = match free_opt {
-            .Some(fb) if fb > 0 => "  ${dim(color, "·")}  ${green(color, bold(color, format_bytes(fb, binary)))} free",
+            .Some(fb) if fb > 0 => "   ${green(color, bold(color, format_bytes(fb, binary)))} free",
             _ => "",
         }
-        let out: str = "\x1b[H"
-        out.push(card_top("bowie › Analyze", w, color))
-        out.push(card_line("${bold(color, "Choose a folder to explore")}${free_hdr}", w, color))
-        out.push(card_line(dim(color, "Read-only exploration — nothing changes unless you press 'd' and confirm."), w, color))
-        out.push(card_divider(w, color))
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
+        first = false
+        fr.top("Analyze")
+        fr.row("${bold(color, "Choose a folder")}${free_hdr}")
+        fr.divider()
 
-        for i in 0..locs.len() {
+        let lbl_w: u64 = if lay.compact { 12 } else { 15 }
+        let sz_w: u64 = 9
+        let path_max: u64 = if lay.body_w > lbl_w + sz_w + 5 { lay.body_w - lbl_w - sz_w - 4 } else { 8 }
+        let end_idx: u64 = if scroll + page_h < locs.len() { scroll + page_h } else { locs.len() }
+        for i in scroll..end_idx {
             let is_cur: bool = i == cursor
-            let sz_s: str = match locs[i].cached_bytes {
-                .Some(b) if b > 0 => format_bytes(b, binary),
-                _ => "",
-            }
-            let lbl_col: str = pad_right(locs[i].label, 16)
-            let path_max: u64 = if inner_body > 34 { inner_body - 32 } else { 14 }
-            let path_col: str = pad_right(truncate_visible(shorten_home(locs[i].path, home), path_max), path_max)
-            let sz_col: str = pad_left(sz_s, 10)
-            let row_plain: str = "${if is_cur { "▸" } else { " " }} ${lbl_col} ${path_col} ${sz_col}"
+            let sz_s: str = match locs[i].cached_bytes { .Some(b) if b > 0 => format_bytes(b, binary), _ => "" }
+            let lbl_col: str = pad_right(truncate_visible(locs[i].label, lbl_w), lbl_w)
+            let path_col: str = pad_right(truncate_middle_path(shorten_home(locs[i].path, home), path_max), path_max)
+            let sz_col: str = pad_left(sz_s, sz_w)
             if is_cur {
-                out.push(card_line(bg_active(color, pad_right(truncate_visible(row_plain, inner_body), inner_body)), w, color))
+                fr.row(bg_active(color, pad_right(truncate_visible("▸ ${lbl_col} ${path_col} ${sz_col}", lay.body_w), lay.body_w)))
             } else {
-                out.push(card_line("  ${bold(color, lbl_col)} ${dim(color, path_col)} ${green(color, sz_col)}", w, color))
+                fr.row("  ${bold(color, lbl_col)} ${dim(color, path_col)} ${green(color, sz_col)}")
             }
         }
-        out.push(card_divider(w, color))
-        out.push(card_line(dim(color, "↑/↓ move  ·  Enter explore  ·  ? help  ·  Esc back"), w, color))
-        out.push(card_bottom(w, color))
-        out.push("\x1b[J")
-        raw_write(out)?
+        fr.divider()
+        fr.row(if lay.compact {
+            "${kh(color, "↑↓", "move")} ${kh(color, "Enter", "open")} ${kh(color, "Esc", "back")}"
+        } else {
+            "${kh(color, "↑↓", "move")}  ${kh(color, "Enter", "open")}  ${kh(color, "?", "help")}  ${kh(color, "Esc", "back")}"
+        })
+        fr.bottom()
+        fr.flush()?
 
-        match read_key_raw() {
-            .Up => cursor = if cursor == 0 { locs.len() - 1 } else { cursor - 1 },
-            .Down => cursor = if cursor + 1 >= locs.len() { 0 } else { cursor + 1 },
-            .Char { ch } if ch == 'k' => cursor = if cursor == 0 { locs.len() - 1 } else { cursor - 1 },
-            .Char { ch } if ch == 'j' => cursor = if cursor + 1 >= locs.len() { 0 } else { cursor + 1 },
-            .Char { ch } if ch == '?' => tui_help_modal(color)?,
-            .Enter | .Right => return .Some(locs[cursor].path.clone()),
-            .Esc | .CtrlC | .Eof => return .None,
-            .Char { ch } if ch == 'q' || ch == 'Q' => return .None,
-            _ => (),
+        match read_input_or_resize(lay.cols, lay.rows) {
+            .Resize => { first = true },
+            .Key { ev } => {
+                if move_list_cursor(ev, locs.len(), page_h, mut cursor, mut scroll) { continue }
+                match ev {
+                    .Char { ch } if ch == '?' => { tui_help_modal(color)?; first = true },
+                    .Enter | .Right => return .Some(locs[cursor].path.clone()),
+                    .Esc | .CtrlC | .Eof => return .None,
+                    .Char { ch } if ch == 'q' || ch == 'Q' => return .None,
+                    _ => (),
+                }
+            },
         }
     }
 }
 
-/// Interactive raw-mode arrow-key disk explorer for `bowie analyze`.
-/// When `show_picker` is true (opened from Home), starts with the instant Location Picker!
-pub fn run_interactive_analyze(
-    start_path: str,
+@derive(std.Eq, std.Show, Copy)
+priv enum AnalyzeHud { Auto, Force }
+
+/// Shared loader for `run_interactive_analyze` (initial open, drill-in, parent, rescan, post-trash).
+priv fn load_analyze_dir(
+    dir: str,
     home: str,
-    trash_dir: str,
     ignore_list: [str],
     top_n: u64,
-    show_picker: bool,
+    hud: AnalyzeHud,
+    use_cache: bool,
+    badge_text: str,
     opts: RenderOpts,
-    mut logger: OpLogger,
     mut sess: SessionCache,
-) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Poll } fails { std.sys.IoError } {
-    let binary: bool = opts.binary
-    let color: bool = opts.color
-    let chosen_start: str = if show_picker {
-        match tui_pick_analyze_location(home, opts, mut sess)? {
-            .Some(p) => p,
-            .None => return,
-        }
-    } else {
-        start_path.clone()
-    }
-    let current: str = bowie.safety.normalize_lexical_path(chosen_start)
-    let now_s: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
-    let init_prog: LiveProgress = if !sess.analyze_reports.contains_str(current) {
+) -> (AnalyzeReport, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Poll } {
+    let ns: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+    let short_d: str = shorten_home(dir, home)
+    let prog: LiveProgress = if (hud is .Force) || !use_cache || !sess.analyze_reports.contains_str(dir) {
         LiveProgress.start(
             ProgressSpec {
-                title: "bowie analyze · ${shorten_home(current, home)}",
+                title: "Analyze ${truncate_middle_path(short_d, 28)}",
                 badge_kind: "readonly",
-                badge_text: "READ-ONLY · SCANNING DISK",
-                counter_label: "Measured",
-                footer: "Esc / q stop early & view results collected so far",
+                badge_text: badge_text.clone(),
+                counter_label: "measured",
+                footer: "Esc stop",
                 total: 0,
                 allow_cancel: true,
             },
-            "Listing ${shorten_home(current, home)}...",
+            "Scanning ${short_d}",
             opts,
         )
     } else {
@@ -1358,347 +1326,324 @@ pub fn run_interactive_analyze(
     }
     let t0: u64 = std.sys.Clock.now()
     let rep: AnalyzeReport = analyze_path_live(
-        current,
-        ignore_list,
-        top_n,
-        10_000_000,
-        AnalyzeOpts { now_secs: now_s, use_cache: true, use_native_du: true },
-        mut sess.analyze_reports,
-        mut sess.disk,
-        mut init_prog,
+        dir, ignore_list, top_n, 10_000_000,
+        AnalyzeOpts { now_secs: ns, use_cache, use_native_du: true },
+        mut sess.analyze_reports, mut sess.disk, mut prog,
     )
-    let elapsed_ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000
+    let ms: u64 = (std.sys.Clock.now() - t0) / 1_000_000
+    let toast: str = if prog.cancelled { yellow(opts.color, "Stopped early (${ms} ms, ${rep.entries.len()} items)") }
+        else if ms < 30 { dim(opts.color, "Loaded in ${ms} ms") }
+        else { dim(opts.color, "Scanned in ${ms} ms") }
+    (rep, toast)
+}
+
+pub struct AnalyzePaths {
+    pub start_path: str,
+    pub home: str,
+    pub config_dir: str,
+    pub trash_dir: str,
+    pub use_cache: bool = true,
+}
+
+pub fn run_interactive_analyze(
+    paths: AnalyzePaths,
+    ignore_list: [str],
+    top_n: u64,
+    show_picker: bool,
+    opts: RenderOpts,
+    mut logger: OpLogger,
+    mut sess: SessionCache,
+) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Poll } fails { std.sys.IoError } {
+    let home: str = paths.home.clone()
+    let config_dir: str = paths.config_dir.clone()
+    let trash_dir: str = paths.trash_dir.clone()
+    let use_cache: bool = paths.use_cache
+    let binary: bool = opts.binary
+    let color: bool = opts.color
+    let active_ignore: Vec<str> = Vec.with_capacity(ignore_list.len() + 4)
+    for i in 0..ignore_list.len() { active_ignore.push(ignore_list[i].clone()) }
+    let chosen_start: str = if show_picker {
+        match tui_pick_analyze_location(home, opts, use_cache, mut sess)? { .Some(p) => p, .None => return }
+    } else {
+        paths.start_path.clone()
+    }
+    let current: str = bowie.safety.normalize_lexical_path(chosen_start)
+    let (rep, toast) = load_analyze_dir(current, home, active_ignore.view_of(), top_n, .Auto, use_cache, "Measuring folders", opts, mut sess)
     let cursor: u64 = 0
     let scroll: u64 = 0
-    let toast: str = if init_prog.cancelled {
-        yellow(color, "Stopped early (${elapsed_ms} ms) — showing ${rep.entries.len()} measured entries")
-    } else if elapsed_ms < 30 {
-        green(color, "» instant (${elapsed_ms} ms from cache)")
-    } else {
-        dim(color, "scanned in ${elapsed_ms} ms · cached for instant reopening")
-    }
+    let filter_text: str = ""
+    let filtering: bool = false
+    let sort_by_name: bool = false
+    let show_hidden: bool = true
+    let first: bool = true
 
     loop {
-        let (w, term_rows) = tui_term_size()
-        let page_h: u64 = if term_rows > 12 { term_rows - 11 } else { 6 }
-        if !rep.entries.is_empty() {
-            if cursor >= rep.entries.len() { cursor = rep.entries.len() - 1 }
-            if cursor < scroll { scroll = cursor }
-            if cursor >= scroll + page_h { scroll = cursor + 1 - page_h }
-        } else {
-            cursor = 0
-            scroll = 0
+        let lay: TermLayout = tui_layout()
+        let chrome: u64 = if lay.compact { if lay.short { 7 } else { 9 } } else { if lay.short { 9 } else { 11 } }
+        let page_h: u64 = if lay.rows > chrome + 2 { lay.rows - chrome } else { 3 }
+
+        let vis: Vec<u64> = []
+        let q_low: str = ascii_lower(filter_text)
+        for i in 0..rep.entries.len() {
+            if !show_hidden && rep.entries[i].name.starts_with(".") { continue }
+            if q_low.is_empty() || ascii_lower(rep.entries[i].name).contains(q_low) { vis.push(i) }
         }
+        if sort_by_name && vis.len() > 1 {
+            vis.sort_by { a, b => ascii_lower(rep.entries[a].name).cmp(ascii_lower(rep.entries[b].name)) }
+        }
+        clamp_list_window(vis.len(), page_h, mut cursor, mut scroll)
 
-        let inner_body: u64 = if w > 8 { w - 5 } else { 44 }
-        let out: str = "\x1b[H\x1b[2J"
-        out.push(card_top("bowie analyze · ${shorten_home(rep.path, home)}", w, color))
-        out.push(card_line(
-            "${bold(color, format_bytes(rep.total_size, binary))}  ${dim(color, "·  ${rep.total_files} files · ${rep.total_dirs} dirs · status: ${rep.scan_status}")}",
-            w,
-            color,
-        ))
-        out.push(card_divider(w, color))
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
+        first = false
+        let bc_max: u64 = if lay.frame_w > 18 { lay.frame_w - 14 } else { 14 }
+        fr.top(truncate_middle_path(shorten_home(rep.path, home), bc_max))
 
-        if rep.entries.is_empty() {
-            out.push(card_line(dim(color, "  Directory is empty or unreadable."), w, color))
+        let count_meta: str = if rep.total_files > 0 { "${rep.total_files} files, ${rep.total_dirs} dirs" } else { "${rep.entries.len()} items" }
+        let mode_tags: str = "${if sort_by_name { "  A-Z" } else { "" }}${if !show_hidden { "  no dotfiles" } else { "" }}"
+        let status_tag: str = if rep.scan_status == "complete" { "" } else { "  ${yellow(color, rep.scan_status)}" }
+        if filtering || !filter_text.is_empty() {
+            fr.row("${cyan(color, "/")} ${bold(color, filter_text)}${if filtering { "▌" } else { "" }}  ${dim(color, "${vis.len()}/${rep.entries.len()} shown  Esc clear")}")
         } else {
-            let max_sz: u64 = if rep.entries[0].size > 0 { rep.entries[0].size } else { 1 }
-            let end_idx: u64 = if scroll + page_h < rep.entries.len() { scroll + page_h } else { rep.entries.len() }
-            for i in scroll..end_idx {
-                let is_cur: bool = i == cursor
-                let pct: f64 = (rep.entries[i].size.to_f64() * 100.0) / max_sz.to_f64()
-                let bar_plain: str = render_bar(pct, 12)
-                let icon: str = if rep.entries[i].is_dir { "▸" } else { "·" }
-                let sz_s: str = pad_left(format_bytes(rep.entries[i].size, binary), 10)
-                let name_max: u64 = if inner_body > 30 { inner_body - 28 } else { 14 }
-                let name_fit: str = pad_right(truncate_visible(sanitize_terminal_text(rep.entries[i].name), name_max), name_max)
+            fr.row("${bold(color, format_bytes(rep.total_size, binary))}   ${dim(color, "${count_meta}${mode_tags}")}${status_tag}")
+        }
+        fr.divider()
+
+        if vis.is_empty() {
+            fr.row(dim(color, if !filter_text.is_empty() || !show_hidden { "No matching entries (Esc clear, h dotfiles)." } else { "Directory is empty or unreadable." }))
+        } else {
+            let max_sz: u64 = 1
+            for k in 0..rep.entries.len() { if rep.entries[k].size > max_sz { max_sz = rep.entries[k].size } }
+            let bar_w: u64 = if lay.cols < 44 { 0 } else if lay.compact { 6 } else { 12 }
+            let sz_w: u64 = if lay.compact { 9 } else { 10 }
+            let overhead: u64 = 5 + sz_w + (if bar_w > 0 { bar_w + 1 } else { 0 })
+            let name_max: u64 = if lay.body_w > overhead + 6 { lay.body_w - overhead } else { 10 }
+            let end_idx: u64 = if scroll + page_h < vis.len() { scroll + page_h } else { vis.len() }
+
+            for vi in scroll..end_idx {
+                let ei: u64 = vis[vi]
+                let is_cur: bool = vi == cursor
+                let pct: f64 = (rep.entries[ei].size.to_f64() * 100.0) / max_sz.to_f64()
+                let icon: str = if rep.entries[ei].is_dir { "▸" } else { "·" }
+                let sz_raw: str = if rep.entries[ei].scan_status == "cloud-skipped" { "cloud" }
+                    else if rep.entries[ei].scan_status == "partial" { "${format_bytes(rep.entries[ei].size, binary)}+" }
+                    else { format_bytes(rep.entries[ei].size, binary) }
+                let sz_s: str = pad_left(sz_raw, sz_w)
+                let name_fit: str = pad_right(truncate_visible(sanitize_terminal_text(rep.entries[ei].name), name_max), name_max)
                 if is_cur {
-                    let row: str = "▸ ${icon} ${name_fit} ${bar_plain} ${sz_s}"
-                    out.push(card_line(bg_active(color, pad_right(truncate_visible(row, inner_body), inner_body)), w, color))
+                    let row: str = if bar_w > 0 { "▸ ${icon} ${name_fit} ${render_bar(pct, bar_w)} ${sz_s}" } else { "▸ ${icon} ${name_fit} ${sz_s}" }
+                    fr.row(bg_active(color, pad_right(truncate_visible(row, lay.body_w), lay.body_w)))
                 } else {
-                    let bar_c: str = render_bar_colored(pct, 12, color)
-                    let dir_s: str = if rep.entries[i].is_dir { bold(color, name_fit) } else { name_fit }
-                    out.push(card_line("  ${dim(color, icon)} ${dir_s} ${bar_c} ${sz_s}", w, color))
+                    let dir_s: str = if rep.entries[ei].is_dir { bold(color, name_fit) } else { name_fit }
+                    let bar_part: str = if bar_w > 0 { " ${render_bar_colored(pct, bar_w, color)}" } else { "" }
+                    fr.row("  ${dim(color, icon)} ${dir_s}${bar_part} ${sz_s}")
                 }
             }
         }
 
-        out.push(card_divider(w, color))
+        fr.divider()
         if !toast.is_empty() {
-            out.push(card_line(toast, w, color))
-        } else if !rep.entries.is_empty() {
-            let sel: AnalyzeEntry = rep.entries[cursor].clone()
-            let kind_s: str = if sel.is_dir { "Directory (Enter to open)" } else { "File (press 'd' to move to Trash)" }
-            out.push(card_line(dim(color, "${shorten_home(sel.path, home)}  ·  ${kind_s}"), w, color))
+            fr.row(toast)
+        } else if !vis.is_empty() {
+            let sel: AnalyzeEntry = rep.entries[vis[cursor]].clone()
+            let pos_s: str = if vis.len() > page_h { "${cursor + 1}/${vis.len()}  " } else { "" }
+            let path_fit: str = truncate_middle_path(shorten_home(sel.path, home), if lay.body_w > 18 { lay.body_w - 14 } else { 14 })
+            fr.row(dim(color, "${pos_s}${path_fit}"))
         }
-        out.push(card_line(dim(color, "↑/↓ move  ·  Enter/→ open  ·  ←/Bksp up  ·  d trash  ·  r refresh  ·  Esc back"), w, color))
-        out.push(card_bottom(w, color))
-        raw_write(out)?
+        let keys_line: str = if filtering {
+            if lay.compact { "${kh(color, "Enter", "apply")}  ${kh(color, "Esc", "clear")}" }
+            else { "${kh(color, "Bksp", "edit")}  ${kh(color, "Ctrl-U", "clear")}  ${kh(color, "Enter", "apply")}  ${kh(color, "Esc", "reset")}" }
+        } else if lay.compact {
+            "${kh(color, "Enter", "open")} ${kh(color, "←", "up")} ${kh(color, "/", "find")} ${kh(color, "d", "trash")} ${kh(color, "Esc", "back")}"
+        } else {
+            "${kh(color, "Enter", "open")}  ${kh(color, "←", "up")}  ${kh(color, "/", "filter")}  ${kh(color, "s", "sort")}  ${kh(color, "h", "dots")}  ${kh(color, "i", "ignore")}  ${kh(color, "d", "trash")}  ${kh(color, "r", "rescan")}  ${kh(color, "Esc", "back")}"
+        }
+        fr.row(keys_line)
+        fr.bottom()
+        fr.flush()?
         toast = ""
 
-        match read_key_raw() {
-            .Up => if !rep.entries.is_empty() {
-                cursor = if cursor == 0 { rep.entries.len() - 1 } else { cursor - 1 }
-            },
-            .Down => if !rep.entries.is_empty() {
-                cursor = if cursor + 1 >= rep.entries.len() { 0 } else { cursor + 1 }
-            },
-            .Char { ch } if ch == 'k' => if !rep.entries.is_empty() {
-                cursor = if cursor == 0 { rep.entries.len() - 1 } else { cursor - 1 }
-            },
-            .Char { ch } if ch == 'j' => if !rep.entries.is_empty() {
-                cursor = if cursor + 1 >= rep.entries.len() { 0 } else { cursor + 1 }
-            },
-            .Enter | .Right => if !rep.entries.is_empty() {
-                let entry: AnalyzeEntry = rep.entries[cursor].clone()
-                if entry.is_dir {
-                    current = entry.path
-                    let ns: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
-                    let sub_prog: LiveProgress = if !sess.analyze_reports.contains_str(current) {
-                        LiveProgress.start(
-                            ProgressSpec {
-                                title: "bowie analyze · ${shorten_home(current, home)}",
-                                badge_kind: "readonly",
-                                badge_text: "READ-ONLY · SCANNING DISK",
-                                counter_label: "Measured",
-                                footer: "Esc / q stop early & view partial results",
-                                total: 0,
-                                allow_cancel: true,
-                            },
-                            "Opening ${shorten_home(current, home)}...",
-                            opts,
-                        )
-                    } else {
-                        LiveProgress.silent()
-                    }
-                    let t1: u64 = std.sys.Clock.now()
-                    rep = analyze_path_live(current, ignore_list, top_n, 10_000_000, AnalyzeOpts { now_secs: ns, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk, mut sub_prog)
-                    let ms1: u64 = (std.sys.Clock.now() - t1) / 1_000_000
-                    if sub_prog.cancelled { toast = yellow(color, "Stopped early (${ms1} ms)") }
-                    else if ms1 < 30 { toast = green(color, "» cached (${ms1} ms)") }
-                    else { toast = dim(color, "scanned in ${ms1} ms") }
-                    cursor = 0
-                    scroll = 0
-                } else {
-                    toast = dim(color, "'${sanitize_terminal_text(entry.name)}' is a file — press 'd' to move it to Trash.")
+        match read_input_or_resize(lay.cols, lay.rows) {
+            .Resize => { first = true; continue },
+            .Key { ev } => {
+                if filtering {
+                    handle_filter_key(ev, mut filter_text, mut filtering, mut cursor, mut scroll)
+                    continue
                 }
-            },
-            .Left | .Backspace => {
-                let par: str = path_dirname(current)
-                if par != current {
-                    current = par
-                    let ns: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
-                    let up_prog: LiveProgress = if !sess.analyze_reports.contains_str(current) {
-                        LiveProgress.start(
-                            ProgressSpec {
-                                title: "bowie analyze · ${shorten_home(current, home)}",
-                                badge_kind: "readonly",
-                                badge_text: "READ-ONLY · SCANNING DISK",
-                                counter_label: "Measured",
-                                footer: "Esc / q stop early & view partial results",
-                                total: 0,
-                                allow_cancel: true,
-                            },
-                            "Loading ${shorten_home(current, home)}...",
-                            opts,
-                        )
-                    } else {
-                        LiveProgress.silent()
-                    }
-                    let t1: u64 = std.sys.Clock.now()
-                    rep = analyze_path_live(current, ignore_list, top_n, 10_000_000, AnalyzeOpts { now_secs: ns, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk, mut up_prog)
-                    let ms1: u64 = (std.sys.Clock.now() - t1) / 1_000_000
-                    if up_prog.cancelled { toast = yellow(color, "Stopped early (${ms1} ms)") }
-                    else if ms1 < 30 { toast = green(color, "» cached (${ms1} ms)") }
-                    cursor = 0
-                    scroll = 0
-                }
-            },
-            .Char { ch } if ch == 'r' || ch == 'R' => {
-                session_invalidate_path(mut sess, current)
-                let ns: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
-                let re_prog: LiveProgress = LiveProgress.start(
-                    ProgressSpec {
-                        title: "bowie analyze · rescanning",
-                        badge_kind: "readonly",
-                        badge_text: "READ-ONLY · LIVE RESCAN",
-                        counter_label: "Measured",
-                        footer: "Esc / q stop early & view partial results",
-                        total: 0,
-                        allow_cancel: true,
+                if move_list_cursor(ev, vis.len(), page_h, mut cursor, mut scroll) { continue }
+                match ev {
+                    .Char { ch } if ch == '/' => { filtering = true },
+                    .Char { ch } if ch == 's' || ch == 'S' => {
+                        sort_by_name = !sort_by_name; cursor = 0; scroll = 0
+                        toast = cyan(color, if sort_by_name { "Sorted A-Z" } else { "Sorted by size" })
                     },
-                    "Rescanning ${shorten_home(current, home)} from disk...",
-                    opts,
-                )
-                let t1: u64 = std.sys.Clock.now()
-                rep = analyze_path_live(current, ignore_list, top_n, 10_000_000, AnalyzeOpts { now_secs: ns, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk, mut re_prog)
-                let ms1: u64 = (std.sys.Clock.now() - t1) / 1_000_000
-                toast = if re_prog.cancelled { yellow(color, "Stopped early (${ms1} ms)") } else { dim(color, "Rescanned in ${ms1} ms") }
-            },
-            .Char { ch } if ch == 'd' || ch == 'D' => if !rep.entries.is_empty() {
-                let target: AnalyzeEntry = rep.entries[cursor].clone()
-                let ok: bool = tui_confirm_modal(ConfirmModalSpec {
-                    title: "Move to Trash",
-                    headline: "${sanitize_terminal_text(target.name)} (${format_bytes(target.size, binary)})",
-                    destination: "Moves safely to Trash (recoverable). Path: ${shorten_home(target.path, home)}",
-                    preview_lines: [shorten_home(target.path, home)],
-                    extra_count: 0,
-                }, color)?
-                if ok {
-                    let stamp: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
-                    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(target.path)?) } catch {
-                        std.sys.IoError { .. } => .None,
-                    }
-                    let fid: Option<std.sys.FileId> = match st_opt {
-                        .Some(st) => std.sys.Stat.file_id(st),
-                        .None => .None,
-                    }
-                    let vres: Result<bowie.safety.ValidatedPath, str> = try {
-                        .Ok(bowie.safety.validate_path(target.path, ignore_list)?)
-                    } catch {
-                        r => .Err(r.format()),
-                    }
-                    match move vres {
-                        .Err(reason) => {
-                            logger.record("SKIPPED", target.path, 0, "", reason)
-                            toast = red(color, "Refused: ${sanitize_terminal_text(reason)}")
-                        },
-                        .Ok(vp) => {
-                            let dres: Result<bowie.safety.DeleteOutcome, str> = try {
-                                .Ok(bowie.safety.execute_delete(vp, .Trash, trash_dir, ignore_list, fid, target.size, stamp)?)
-                            } catch {
-                                std.sys.IoError { kind, .. } => .Err(kind.message()),
-                                r => .Err(r.format()),
-                            }
-                            match dres {
-                                .Ok(o) => {
-                                    logger.record(o.action, o.path, target.size, o.dest, "analyze")
-                                    session_invalidate_path(mut sess, target.path)
-                                    session_record_activity(mut sess, target.size, 1, "Trashed ${sanitize_terminal_text(target.name)} (Analyze)")
-                                    let ns: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
-                                    let ref_prog: LiveProgress = LiveProgress.start(
-                                        ProgressSpec {
-                                            title: "bowie analyze · refreshing",
-                                            badge_kind: "readonly",
-                                            badge_text: "UPDATING VIEW",
-                                            counter_label: "Measured",
-                                            footer: "Recalculating ${shorten_home(current, home)}...",
-                                            total: 0,
-                                            allow_cancel: false,
+                    .Char { ch } if ch == 'h' || ch == 'H' => {
+                        show_hidden = !show_hidden; cursor = 0; scroll = 0
+                        toast = cyan(color, if show_hidden { "Showing dotfiles" } else { "Hiding dotfiles" })
+                    },
+                    .Char { ch } if ch == '?' => { tui_help_modal(color)?; first = true },
+                    .Char { ch } if (ch == 'i' || ch == 'I') && !vis.is_empty() && !config_dir.is_empty() => {
+                        let target: AnalyzeEntry = rep.entries[vis[cursor]].clone()
+                        match try_inline_ignore(config_dir, home, target.path) {
+                            .Ok((added, stored)) => {
+                                if !active_ignore.contains(stored) { active_ignore.push(stored.clone()) }
+                                toast = if added { green(color, "✓ Protected ${shorten_home(stored, home)}") } else { dim(color, "Already protected") }
+                            },
+                            .Err(e) => { toast = red(color, "Protect failed: ${e}") },
+                        }
+                    },
+                    .Enter | .Right => if !vis.is_empty() {
+                        let entry: AnalyzeEntry = rep.entries[vis[cursor]].clone()
+                        if entry.is_dir {
+                            current = entry.path; filter_text = ""; cursor = 0; scroll = 0; first = true
+                            let (r2, t2) = load_analyze_dir(current, home, active_ignore.view_of(), top_n, .Auto, use_cache, "Measuring folders", opts, mut sess)
+                            rep = r2; toast = t2
+                        } else {
+                            toast = dim(color, "'${sanitize_terminal_text(entry.name)}' is a file — press 'd' to Trash.")
+                        }
+                    },
+                    .Left | .Backspace => {
+                        let par: str = path_dirname(current)
+                        if par != current {
+                            current = par; filter_text = ""; cursor = 0; scroll = 0; first = true
+                            let (r2, t2) = load_analyze_dir(current, home, active_ignore.view_of(), top_n, .Auto, use_cache, "Measuring folders", opts, mut sess)
+                            rep = r2; toast = t2
+                        }
+                    },
+                    .Char { ch } if ch == 'r' || ch == 'R' => {
+                        if use_cache {
+                            session_invalidate_path(mut sess, rep.path)
+                            if current != rep.path { session_invalidate_path(mut sess, current) }
+                        }
+                        first = true
+                        let (r2, t2) = load_analyze_dir(current, home, active_ignore.view_of(), top_n, .Force, use_cache, "Rescanning folder", opts, mut sess)
+                        rep = r2; toast = t2
+                    },
+                    .Char { ch } if (ch == 'd' || ch == 'D') && !vis.is_empty() => {
+                        let target: AnalyzeEntry = rep.entries[vis[cursor]].clone()
+                        let ok: bool = tui_confirm_modal(ConfirmModalSpec {
+                            title: "Move to Trash",
+                            headline: "${sanitize_terminal_text(target.name)} (${format_bytes(target.size, binary)})",
+                            destination: "Moves safely to Trash (recoverable).",
+                            preview_lines: [shorten_home(target.path, home)],
+                            confirm_label: "Move to Trash", cancel_label: "Keep item",
+                        }, color)?
+                        first = true
+                        if ok {
+                            let stamp: u64 = (std.sys.Clock.wall().ns / 1_000_000_000i64).to_u64()
+                            let fid: Option<std.sys.FileId> = match (try std.sys.Fs.stat(target.path)).ok() { .Some(st) => std.sys.Stat.file_id(st), .None => .None }
+                            let vres: Result<bowie.safety.ValidatedPath, str> = try { .Ok(bowie.safety.validate_path(target.path, active_ignore.view_of())?) } catch { r => .Err(r.format()) }
+                            match move vres {
+                                .Err(reason) => { logger.record("SKIPPED", target.path, 0, "", reason); toast = red(color, "Refused: ${sanitize_terminal_text(reason)}") },
+                                .Ok(vp) => {
+                                    let dres: Result<bowie.safety.DeleteOutcome, str> = try {
+                                        .Ok(bowie.safety.execute_delete(vp, .Trash, trash_dir, active_ignore.view_of(), fid, target.size, stamp)?)
+                                    } catch { std.sys.IoError { kind, .. } => .Err(kind.message()), r => .Err(r.format()) }
+                                    match dres {
+                                        .Ok(o) => {
+                                            logger.record(o.action, o.path, target.size, o.dest, "analyze")
+                                            session_invalidate_path(mut sess, target.path)
+                                            session_record_activity(mut sess, target.size, 1, "Trashed ${sanitize_terminal_text(target.name)}")
+                                            let (r2, _) = load_analyze_dir(current, home, active_ignore.view_of(), top_n, .Force, use_cache, "Refreshing folder", opts, mut sess)
+                                            rep = r2
+                                            toast = green(color, "✓ Moved '${sanitize_terminal_text(target.name)}' to Trash")
                                         },
-                                        "Refreshing ${shorten_home(current, home)}...",
-                                        opts,
-                                    )
-                                    rep = analyze_path_live(current, ignore_list, top_n, 10_000_000, AnalyzeOpts { now_secs: ns, use_cache: true, use_native_du: true }, mut sess.analyze_reports, mut sess.disk, mut ref_prog)
-                                    toast = green(color, "✓ Moved '${sanitize_terminal_text(target.name)}' to Trash")
-                                },
-                                .Err(e) => {
-                                    logger.record("FAILED", target.path, 0, "", e)
-                                    toast = red(color, "Failed: ${sanitize_terminal_text(e)}")
+                                        .Err(e) => { logger.record("FAILED", target.path, 0, "", e); toast = red(color, "Failed: ${sanitize_terminal_text(e)}") },
+                                    }
                                 },
                             }
-                        },
-                    }
+                        }
+                    },
+                    .Esc => if !filter_text.is_empty() { filter_text = ""; cursor = 0; scroll = 0 } else { return },
+                    .CtrlC | .Eof => return,
+                    .Char { ch } if ch == 'q' || ch == 'Q' => return,
+                    _ => (),
                 }
             },
-            .Esc | .CtrlC | .Eof => return,
-            .Char { ch } if ch == 'q' || ch == 'Q' => return,
-            _ => (),
         }
     }
 }
 
-/// Interactive raw-mode live health dashboard with automatic 2-second streaming refresh
-/// (`p` pause/resume live, `r` refresh immediately, `Esc`/`q` back).
 pub fn run_interactive_status(opts: RenderOpts) needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Clock, std.sys.Process, std.sys.Poll } fails { std.sys.IoError } {
     let color: bool = opts.color
     let live_auto: bool = true
-    let sample_n: u64 = 0
+    let interval_secs: u64 = 2
+    let compact_view: bool = false
+    let sampler: StatusSampler = StatusSampler {}
     let st_opt: Option<SystemStatus> = .None
     let last_ms: u64 = 0
+    let first: bool = true
 
     loop {
         if st_opt is .None {
             let prog: LiveProgress = LiveProgress.start(
                 ProgressSpec {
-                    title: "bowie status · sampling hardware",
-                    badge_kind: "readonly",
-                    badge_text: "READ-ONLY · LIVE MONITOR",
-                    counter_label: "Probes",
-                    footer: "Sampling CPU, memory, APFS disk, battery & processes in parallel...",
-                    total: 0,
-                    allow_cancel: false,
+                    title: "Status", badge_kind: "readonly", badge_text: "Reading system metrics",
+                    counter_label: "", footer: "Sampling CPU, memory, disk, and processes", allow_cancel: false,
                 },
-                "Running parallel OS telemetry probes...",
-                opts,
+                "Collecting live snapshot", opts,
             )
             let t0: u64 = std.sys.Clock.now()
-            let fresh: SystemStatus = collect_system_status()
+            let fresh: SystemStatus = collect_system_status_sampled(mut sampler)
             last_ms = (std.sys.Clock.now() - t0) / 1_000_000
-            sample_n += 1
             let _ = prog
             st_opt = .Some(fresh)
+            first = true
         }
         let Some(st) = st_opt else { return }
 
-        let (w, _) = tui_term_size()
-        let mode_pill: str = if live_auto {
-            green(color, bold(color, "● LIVE 2s"))
+        let lay: TermLayout = tui_layout()
+        let mode_pill: str = if live_auto { green(color, bold(color, "● ${interval_secs}s")) } else { yellow(color, "● paused") }
+        let footer_txt: str = if lay.compact {
+            " ${mode_pill} ${dim(color, "${last_ms}ms")}  ${kh(color, "p", "pause")} ${kh(color, "1/2/5", "rate")} ${kh(color, "Esc", "back")}"
         } else {
-            yellow(color, "● PAUSED")
+            "  ${mode_pill}  ${dim(color, "${last_ms}ms")}   ${kh(color, "p", "pause")}  ${kh(color, "1/2/5", "rate")}  ${kh(color, "c", "compact")}  ${kh(color, "r", "refresh")}  ${kh(color, "?", "help")}  ${kh(color, "Esc", "back")}"
         }
-        let footer_txt: str = truncate_visible(
-            "  ${mode_pill}  ${dim(color, "#${sample_n} (${last_ms} ms) · p pause · r refresh · Esc back")}",
-            w,
-        )
-        let out: str = "\x1b[H"
-        out.push(render_status_dashboard_width(st, opts, w))
-        out.push("\n${footer_txt}\n")
-        out.push("\x1b[J")
-        raw_write(out)?
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
+        first = false
+        fr.push_block(render_status_dashboard_rich(st, opts, lay.frame_w, sampler.cpu_history.view_of(), sampler.mem_history.view_of(), compact_view))
+        fr.push_raw(footer_txt)
+        fr.flush()?
 
-        let key_opt: Option<KeyEvent> = if live_auto {
-            read_key_timeout(2_000_000_000u64)
+        let key_opt: Option<KeyEvent> = .None
+        let resized: bool = false
+        if live_auto {
+            let waited_ms: u64 = 0
+            let target_ms: u64 = interval_secs * 1000
+            while waited_ms < target_ms {
+                let slice_ms: u64 = if target_ms - waited_ms > 200 { 200 } else { target_ms - waited_ms }
+                match read_key_timeout(slice_ms * 1_000_000u64) {
+                    .Some(k) => { key_opt = .Some(k); break },
+                    .None => {
+                        let (nc, nr) = query_term_size()
+                        if nc != lay.cols || nr != lay.rows { resized = true; break }
+                        waited_ms += slice_ms
+                    },
+                }
+            }
         } else {
-            .Some(read_key_raw())
+            match read_input_or_resize(lay.cols, lay.rows) {
+                .Resize => { resized = true },
+                .Key { ev } => { key_opt = .Some(ev) },
+            }
         }
+        if resized { first = true; continue }
         match key_opt {
             .None => {
-                // Auto-refresh smoothly IN PLACE (no blank loading screen flash!)
-                let pulse_f: str = truncate_visible(
-                    "  ${pill_readonly(color, "⠋ SAMPLING")}  ${dim(color, "updating live metrics... · p pause · Esc back")}",
-                    w,
-                )
-                let pulse_line: str = "\x1b[H"
-                pulse_line.push(render_status_dashboard_width(st, opts, w))
-                pulse_line.push("\n${pulse_f}\n")
-                pulse_line.push("\x1b[J")
-                raw_write(pulse_line)?
                 let t0: u64 = std.sys.Clock.now()
-                let fresh: SystemStatus = collect_system_status()
+                st_opt = .Some(collect_system_status_sampled(mut sampler))
                 last_ms = (std.sys.Clock.now() - t0) / 1_000_000
-                sample_n += 1
-                st_opt = .Some(fresh)
             },
-            .Some(.Char { ch }) if ch == 'p' || ch == 'P' || ch == ' ' => {
-                live_auto = !live_auto
-            },
+            .Some(.Char { ch }) if ch == 'p' || ch == 'P' => { live_auto = !live_auto },
+            .Some(.Space) => { live_auto = !live_auto },
+            .Some(.Char { ch }) if ch == '1' => { interval_secs = 1; live_auto = true },
+            .Some(.Char { ch }) if ch == '2' => { interval_secs = 2; live_auto = true },
+            .Some(.Char { ch }) if ch == '5' => { interval_secs = 5; live_auto = true },
+            .Some(.Char { ch }) if ch == 'c' || ch == 'C' => { compact_view = !compact_view; first = true },
+            .Some(.Char { ch }) if ch == '?' => { tui_help_modal(color)?; first = true },
             .Some(.Char { ch }) if ch == 'r' || ch == 'R' => {
-                let pulse_f: str = truncate_visible(
-                    "  ${pill_readonly(color, "⠋ SAMPLING")}  ${dim(color, "refreshing now...")}",
-                    w,
-                )
-                let pulse_line: str = "\x1b[H"
-                pulse_line.push(render_status_dashboard_width(st, opts, w))
-                pulse_line.push("\n${pulse_f}\n")
-                pulse_line.push("\x1b[J")
-                raw_write(pulse_line)?
                 let t0: u64 = std.sys.Clock.now()
-                let fresh: SystemStatus = collect_system_status()
+                st_opt = .Some(collect_system_status_sampled(mut sampler))
                 last_ms = (std.sys.Clock.now() - t0) / 1_000_000
-                sample_n += 1
-                st_opt = .Some(fresh)
             },
             .Some(.Esc) | .Some(.CtrlC) | .Some(.Eof) | .Some(.Enter) => return,
             .Some(.Char { ch }) if ch == 'q' || ch == 'Q' => return,
@@ -1707,19 +1652,14 @@ pub fn run_interactive_status(opts: RenderOpts) needs { std.sys.Fs, std.sys.Env,
     }
 }
 
-/// Interactive raw-mode paginated application picker (`bowie uninstall`) with live `/` search & `r` rescan.
-pub fn tui_pick_uninstall_app(apps: [InstalledApp], opts: RenderOpts, timing_note: str) -> AppPickAction needs { std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+pub fn tui_pick_uninstall_app(apps: [InstalledApp], opts: RenderOpts, timing_note: str) -> AppPickAction needs { std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
     let color: bool = opts.color
     let binary: bool = opts.binary
     if apps.is_empty() {
         let act: ResultAction = tui_result_screen(ResultScreen {
-            title: "bowie › Uninstall",
-            badge_kind: "readonly",
-            badge_text: "No apps found",
-            headline: "No applications discovered",
-            subtext: "Uninstall discovers macOS .app bundles in /Applications and ~/Applications.",
-            footer_note: "No files were modified.",
-            rows: [],
+            title: "bowie › Uninstall", badge_kind: "readonly", badge_text: "No apps found",
+            headline: "No applications discovered", subtext: "Uninstall discovers macOS .app bundles in /Applications and ~/Applications.",
+            footer_note: "No files were modified.", rows: [],
         }, color)?
         return if act is .Rescan { .Rescan } else { .Cancel }
     }
@@ -1728,248 +1668,279 @@ pub fn tui_pick_uninstall_app(apps: [InstalledApp], opts: RenderOpts, timing_not
     let notice: str = ""
     let filter_text: str = ""
     let filtering: bool = false
+    let sort_by_name: bool = false
+    let first: bool = true
     loop {
-        let (w, term_rows) = tui_term_size()
-        let page_h: u64 = if term_rows > 13 { term_rows - 12 } else { 6 }
+        let lay: TermLayout = tui_layout()
+        let chrome: u64 = if lay.compact { if lay.short { 7 } else { 9 } } else { if lay.short { 9 } else { 11 } }
+        let page_h: u64 = if lay.rows > chrome + 2 { lay.rows - chrome } else { 3 }
         let vis: Vec<u64> = []
         let q_low: str = ascii_lower(filter_text)
         for i in 0..apps.len() {
-            if q_low.is_empty()
-                || ascii_lower(apps[i].name).contains(q_low)
-                || ascii_lower(apps[i].bundle_id).contains(q_low)
-            {
-                vis.push(i)
-            }
+            if q_low.is_empty() || ascii_lower(apps[i].name).contains(q_low) || ascii_lower(apps[i].bundle_id).contains(q_low) { vis.push(i) }
         }
-        if !vis.is_empty() {
-            if cursor >= vis.len() { cursor = vis.len() - 1 }
-            if cursor < scroll { scroll = cursor }
-            if cursor >= scroll + page_h { scroll = cursor + 1 - page_h }
-        } else {
-            cursor = 0
-            scroll = 0
+        if sort_by_name && vis.len() > 1 {
+            vis.sort_by { a, b => ascii_lower(apps[a].name).cmp(ascii_lower(apps[b].name)) }
         }
-        let inner_body: u64 = if w > 8 { w - 5 } else { 44 }
+        clamp_list_window(vis.len(), page_h, mut cursor, mut scroll)
 
-        let out: str = "\x1b[H"
-        out.push(card_top("bowie › Uninstall · ${apps.len()} apps", w, color))
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
+        first = false
+        fr.top("Uninstall (${apps.len()} apps)${if sort_by_name { " A-Z" } else { "" }}")
         if filtering || !filter_text.is_empty() {
-            let caret: str = if filtering { "▌" } else { "" }
-            out.push(card_line(
-                "${cyan(color, "Filter:")} ${bold(color, filter_text)}${caret}  ${dim(color, "(${vis.len()} of ${apps.len()} shown · Esc clear)")}",
-                w,
-                color,
-            ))
+            fr.row("${cyan(color, "/")} ${bold(color, filter_text)}${if filtering { "▌" } else { "" }}  ${dim(color, "${vis.len()}/${apps.len()} shown  Esc clear")}")
         } else {
-            out.push(card_line("${pill_preview(color, "Moves to Trash")}  ${dim(color, timing_note)}", w, color))
+            fr.row(dim(color, timing_note))
         }
-        out.push(card_divider(w, color))
+        fr.divider()
 
         if vis.is_empty() {
-            out.push(card_line(dim(color, "  No apps match '${sanitize_terminal_text(filter_text)}' (press Esc to clear)."), w, color))
+            fr.row(dim(color, "No apps match '${sanitize_terminal_text(filter_text)}' (Esc clear)."))
         } else {
             let end_idx: u64 = if scroll + page_h < vis.len() { scroll + page_h } else { vis.len() }
+            let sz_w: u64 = if lay.compact { 9 } else { 10 }
+            let left_max: u64 = if lay.body_w > sz_w + 5 { lay.body_w - sz_w - 4 } else { 12 }
             for vi in scroll..end_idx {
                 let idx: u64 = vis[vi]
                 let is_cur: bool = vi == cursor
-                let tag: str = if apps[idx].protected { " (protected)" }
-                    else if !apps[idx].official_uninstaller.is_empty() { " (official uninstaller)" }
-                    else { "" }
-                let left_max: u64 = if inner_body > 20 { inner_body - 16 } else { 20 }
+                let tag: str = if apps[idx].protected { " (protected)" } else if !apps[idx].official_uninstaller.is_empty() { " (vendor)" } else { "" }
                 let nm: str = pad_right(truncate_visible(sanitize_terminal_text("${apps[idx].name}${tag}"), left_max), left_max)
-                let sz: str = pad_left(format_bytes(apps[idx].size, binary), 10)
-                let row: str = "${if is_cur { "▸" } else { " " }} ${nm} ${sz}"
-                if is_cur {
-                    out.push(card_line(bg_active(color, pad_right(truncate_visible(row, inner_body), inner_body)), w, color))
-                } else {
-                    out.push(card_line(row, w, color))
-                }
+                let row: str = "${if is_cur { "▸" } else { " " }} ${nm} ${pad_left(format_bytes(apps[idx].size, binary), sz_w)}"
+                fr.row(if is_cur { bg_active(color, pad_right(truncate_visible(row, lay.body_w), lay.body_w)) } else { row })
             }
         }
-        out.push(card_divider(w, color))
-        if !notice.is_empty() {
-            out.push(card_line(yellow(color, notice), w, color))
-        } else if !vis.is_empty() {
-            let ci: u64 = vis[cursor]
-            out.push(card_line(dim(color, "${apps[ci].bundle_id}  ·  ${apps[ci].path}"), w, color))
-        } else {
-            out.push(card_line(dim(color, "Press Esc to clear filter"), w, color))
-        }
+        fr.divider()
+        if !notice.is_empty() { fr.row(yellow(color, notice)) }
+        else if !vis.is_empty() { fr.row(dim(color, "${apps[vis[cursor]].bundle_id}   ${apps[vis[cursor]].path}")) }
+        else { fr.row(dim(color, "Esc to clear filter")) }
         let hint: str = if filtering {
-            "Type to filter  ·  Backspace edit  ·  Enter apply  ·  Esc clear"
+            if lay.compact { "${kh(color, "Enter", "apply")}  ${kh(color, "Esc", "clear")}" }
+            else { "${kh(color, "Bksp", "edit")}  ${kh(color, "Ctrl-U", "clear")}  ${kh(color, "Enter", "apply")}  ${kh(color, "Esc", "reset")}" }
+        } else if lay.compact {
+            "${kh(color, "Enter", "open")} ${kh(color, "/", "find")} ${kh(color, "s", "sort")} ${kh(color, "Esc", "back")}"
         } else {
-            "Enter review  ·  / filter  ·  r rescan  ·  ? help  ·  Esc back"
+            "${kh(color, "Enter", "review")}  ${kh(color, "/", "filter")}  ${kh(color, "s", "sort")}  ${kh(color, "r", "rescan")}  ${kh(color, "?", "help")}  ${kh(color, "Esc", "back")}"
         }
-        out.push(card_line(dim(color, hint), w, color))
-        out.push(card_bottom(w, color))
-        out.push("\x1b[J")
-        raw_write(out)?
+        fr.row(hint)
+        fr.bottom()
+        fr.flush()?
         notice = ""
 
-        if filtering {
-            match read_key_raw() {
-                .Enter => filtering = false,
-                .Esc | .CtrlC => {
-                    filtering = false
-                    filter_text = ""
-                    cursor = 0
-                    scroll = 0
-                },
-                .Backspace => if !filter_text.is_empty() {
-                    filter_text = filter_text[0..filter_text.len() - 1].clone()
-                    cursor = 0
-                    scroll = 0
-                },
-                .Char { ch } if ch >= 32u8 && ch < 127u8 => if filter_text.len() < 40 {
-                    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1)
-                    b.push_byte(ch)
-                    filter_text.push(b.to_str() ?? "")
-                    cursor = 0
-                    scroll = 0
-                },
-                _ => (),
-            }
-            continue
-        }
-
-        match read_key_raw() {
-            .Up => if !vis.is_empty() { cursor = if cursor == 0 { vis.len() - 1 } else { cursor - 1 } },
-            .Down => if !vis.is_empty() { cursor = if cursor + 1 >= vis.len() { 0 } else { cursor + 1 } },
-            .Char { ch } if ch == 'k' => if !vis.is_empty() { cursor = if cursor == 0 { vis.len() - 1 } else { cursor - 1 } },
-            .Char { ch } if ch == 'j' => if !vis.is_empty() { cursor = if cursor + 1 >= vis.len() { 0 } else { cursor + 1 } },
-            .Char { ch } if ch == '/' => filtering = true,
-            .Char { ch } if ch == '?' => tui_help_modal(color)?,
-            .Char { ch } if ch == 'r' || ch == 'R' => return .Rescan,
-            .Enter => if !vis.is_empty() {
-                let ci: u64 = vis[cursor]
-                if apps[ci].protected {
-                    notice = "'${apps[ci].name}' is system- or EDR-protected and cannot be uninstalled."
+        match read_input_or_resize(lay.cols, lay.rows) {
+            .Resize => { first = true; continue },
+            .Key { ev } => {
+                if filtering {
+                    handle_filter_key(ev, mut filter_text, mut filtering, mut cursor, mut scroll)
                     continue
                 }
-                return .Picked { app: apps[ci].clone() }
+                if move_list_cursor(ev, vis.len(), page_h, mut cursor, mut scroll) { continue }
+                match ev {
+                    .Char { ch } if ch == 's' || ch == 'S' => { sort_by_name = !sort_by_name; cursor = 0; scroll = 0 },
+                    .Char { ch } if ch == '/' => filtering = true,
+                    .Char { ch } if ch == '?' => { tui_help_modal(color)?; first = true },
+                    .Char { ch } if ch == 'r' || ch == 'R' => return .Rescan,
+                    .Enter => if !vis.is_empty() {
+                        let ci: u64 = vis[cursor]
+                        if apps[ci].protected { notice = "'${apps[ci].name}' is system- or EDR-protected."; continue }
+                        return .Picked { app: apps[ci].clone() }
+                    },
+                    .Esc => if !filter_text.is_empty() { filter_text = ""; cursor = 0; scroll = 0 } else { return .Cancel },
+                    .CtrlC | .Eof => return .Cancel,
+                    .Char { ch } if ch == 'q' || ch == 'Q' => return .Cancel,
+                    _ => (),
+                }
             },
-            .Esc => if !filter_text.is_empty() {
-                filter_text = ""
-                cursor = 0
-                scroll = 0
-            } else {
-                return .Cancel
-            },
-            .CtrlC | .Eof => return .Cancel,
-            .Char { ch } if ch == 'q' || ch == 'Q' => return .Cancel,
-            _ => (),
         }
     }
 }
 
-/// Interactive raw-mode settings editor (`bowie config`).
-pub fn run_interactive_config(
-    config_dir: str,
-    mut cfg: BowieConfig,
-    color: bool,
-) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty } fails { std.sys.IoError } {
+priv fn remove_ignore_entry_prompt(ep: str, editable: bool, config_dir: str, home: str, color: bool) -> str needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
+    if !editable {
+        return yellow(color, "Edit ~/.config/mole/whitelist to remove legacy Mole entries.")
+    }
+    let ok: bool = tui_confirm_modal(ConfirmModalSpec {
+        title: "Remove ignore protection",
+        headline: shorten_home(ep, home),
+        destination: "Removes this rule from bowie's ignore list (does not delete any files).",
+        preview_lines: [ep.clone()],
+        confirm_label: "Remove rule", cancel_label: "Keep protected",
+    }, color)?
+    if ok {
+        let res: Option<(bool, str)> = try ignore_remove(config_dir, home, ep)
+        if res is .Some(_) {
+            return green(color, "✓ Removed protection rule")
+        }
+        return red(color, "Could not update ignore list")
+    }
+    ""
+}
+
+pub fn run_interactive_ignore(config_dir: str, home: str, color: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
     let cursor: u64 = 0
-    let status_msg: str = ""
+    let scroll: u64 = 0
+    let toast: str = ""
+    let first: bool = true
     loop {
-        let (w, _) = tui_term_size()
-        let inner_body: u64 = if w > 8 { w - 5 } else { 44 }
-        let labels: [str; 3] = [
-            "Purge preselect age (days)",
-            "Use binary IEC units (KiB/MiB/GiB)",
-            "Write 0600 JSONL audit history",
-        ]
-        let vals: [str; 3] = [
-            "${cfg.purge_min_age_days} days  (←/→ adjust)",
-            if cfg.default_binary_units { "ON   (IEC KiB/MiB)" } else { "OFF  (SI KB/MB)" },
-            if cfg.operation_log_enabled { "ON   (enabled)" } else { "OFF  (disabled)" },
-        ]
-        let out: str = "\x1b[H\x1b[2J"
-        out.push(card_top("bowie settings", w, color))
-        out.push(card_line(dim(color, "Config file: ${config_file_path(config_dir)}"), w, color))
-        out.push(card_divider(w, color))
-        for i in 0..3 {
-            let is_cur: bool = i == cursor
-            let row: str = "${if is_cur { "▸" } else { " " }} ${pad_right(labels[i], 38)} ${vals[i]}"
-            if is_cur {
-                out.push(card_line(bg_active(color, pad_right(truncate_visible(row, inner_body), inner_body)), w, color))
-            } else {
-                out.push(card_line(row, w, color))
+        let bowie_entries: Vec<str> = (try load_path_list(ignore_file_path(config_dir), home)).ok() ?? []
+        let all_entries: Vec<(str, bool)> = []
+        for p in bowie_entries { all_entries.push((p.clone(), true)) }
+        let mole_entries: Vec<str> = (try load_path_list(std.path.join(home, ".config/mole/whitelist"), home)).ok() ?? []
+        for mp in mole_entries { if !bowie_entries.contains(mp) { all_entries.push((mp.clone(), false)) } }
+
+        let lay: TermLayout = tui_layout()
+        let chrome: u64 = if lay.compact { 7 } else { 9 }
+        let page_h: u64 = if lay.rows > chrome + 2 { lay.rows - chrome } else { 3 }
+        clamp_list_window(all_entries.len(), page_h, mut cursor, mut scroll)
+
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
+        first = false
+        fr.top("Ignored Paths (${all_entries.len()})")
+        fr.row(dim(color, "Press i in Clean, Purge, or Analyze to ignore a path."))
+        fr.divider()
+
+        if all_entries.is_empty() {
+            fr.row(dim(color, "No custom ignored paths configured."))
+        } else {
+            let end_idx: u64 = if scroll + page_h < all_entries.len() { scroll + page_h } else { all_entries.len() }
+            let p_max: u64 = if lay.body_w > 13 { lay.body_w - 12 } else { 14 }
+            for i in scroll..end_idx {
+                let (ep, editable) = all_entries[i]
+                let is_cur: bool = i == cursor
+                let p_fit: str = pad_right(truncate_middle_path(shorten_home(ep, home), p_max), p_max)
+                let src_tag: str = pad_left(if editable { "bowie" } else { "mole" }, 8)
+                fr.row(if is_cur { bg_active(color, pad_right(truncate_visible("▸ ${p_fit} ${src_tag}", lay.body_w), lay.body_w)) } else { "  ${p_fit} ${dim(color, src_tag)}" })
             }
         }
-        out.push(card_divider(w, color))
-        if !status_msg.is_empty() {
-            out.push(card_line(status_msg, w, color))
+        fr.divider()
+        if !toast.is_empty() { fr.row(toast) }
+        else if !all_entries.is_empty() {
+            let (ep, editable) = all_entries[cursor]
+            fr.row(dim(color, "${shorten_home(ep, home)}  ${if editable { "(d to remove)" } else { "(from ~/.config/mole/whitelist)" }}"))
+        } else { fr.row(dim(color, "CLI: bowie ignore add <path>")) }
+        fr.row(if lay.compact {
+            "${kh(color, "↑↓", "move")} ${kh(color, "d", "remove")} ${kh(color, "Esc", "back")}"
+        } else {
+            "${kh(color, "↑↓", "move")}  ${kh(color, "d", "remove rule")}  ${kh(color, "?", "help")}  ${kh(color, "Esc", "back")}"
+        })
+        fr.bottom()
+        fr.flush()?
+        toast = ""
+
+        match read_input_or_resize(lay.cols, lay.rows) {
+            .Resize => { first = true },
+            .Key { ev } => {
+                if move_list_cursor(ev, all_entries.len(), page_h, mut cursor, mut scroll) { continue }
+                match ev {
+                    .Char { ch } if ch == '?' => { tui_help_modal(color)?; first = true },
+                    .Delete | .Backspace => if !all_entries.is_empty() {
+                        let (ep, editable) = all_entries[cursor]
+                        toast = remove_ignore_entry_prompt(ep, editable, config_dir, home, color)?
+                        first = true
+                    },
+                    .Char { ch } if (ch == 'd' || ch == 'D') && !all_entries.is_empty() => {
+                        let (ep, editable) = all_entries[cursor]
+                        toast = remove_ignore_entry_prompt(ep, editable, config_dir, home, color)?
+                        first = true
+                    },
+                    .Esc | .CtrlC | .Eof => return,
+                    .Char { ch } if ch == 'q' || ch == 'Q' => return,
+                    _ => (),
+                }
+            },
         }
-        out.push(card_line(dim(color, "↑/↓ move  ·  Space/Enter toggle  ·  ←/→ adjust days  ·  Esc back"), w, color))
-        out.push(card_bottom(w, color))
-        raw_write(out)?
+    }
+}
+
+pub fn run_interactive_config(config_dir: str, mut cfg: BowieConfig, color: bool) needs { std.sys.Fs, std.sys.Stdio, std.sys.Tty, std.sys.Poll } fails { std.sys.IoError } {
+    let cursor: u64 = 0
+    let status_msg: str = ""
+    let first: bool = true
+    loop {
+        let lay: TermLayout = tui_layout()
+        let labels: [str; 3] = if lay.compact { ["Purge age (days)", "Binary IEC units", "Operation log"] }
+            else { ["Purge preselect age (days)", "Use binary IEC units (KiB/MiB/GiB)", "Write operation history log"] }
+        let vals: [str; 3] = if lay.compact {
+            ["${cfg.purge_min_age_days}d (←/→)", if cfg.default_binary_units { "ON (IEC)" } else { "OFF (SI)" }, if cfg.operation_log_enabled { "ON" } else { "OFF" }]
+        } else {
+            ["${cfg.purge_min_age_days} days  (←/→)", if cfg.default_binary_units { "ON   (KiB/MiB)" } else { "OFF  (KB/MB)" }, if cfg.operation_log_enabled { "ON" } else { "OFF" }]
+        }
+        let lbl_w: u64 = if lay.compact { if lay.body_w > 16 { lay.body_w - 14 } else { 14 } } else { if lay.body_w > 26 { lay.body_w - 24 } else { 22 } }
+
+        let fr: TuiFrame = TuiFrame.begin(lay, color, clear_if(first))
+        first = false
+        fr.top("Settings")
+        if !lay.short { fr.row(dim(color, truncate_middle_path(config_file_path(config_dir), lay.body_w))) }
+        fr.divider()
+        for i in 0..3 {
+            let is_cur: bool = i == cursor
+            let row: str = "${if is_cur { "▸" } else { " " }} ${pad_right(truncate_visible(labels[i], lbl_w), lbl_w)} ${vals[i]}"
+            fr.row(if is_cur { bg_active(color, pad_right(truncate_visible(row, lay.body_w), lay.body_w)) } else { row })
+        }
+        fr.divider()
+        if !status_msg.is_empty() { fr.row(status_msg) }
+        fr.row(if lay.compact {
+            "${kh(color, "↑↓", "move")} ${kh(color, "Spc", "toggle")} ${kh(color, "←→", "days")} ${kh(color, "Esc", "back")}"
+        } else {
+            "${kh(color, "↑↓", "move")}  ${kh(color, "Space", "toggle")}  ${kh(color, "←→", "adjust days")}  ${kh(color, "?", "help")}  ${kh(color, "Esc", "back")}"
+        })
+        fr.bottom()
+        fr.flush()?
         status_msg = ""
 
         let changed: bool = false
-        match read_key_raw() {
-            .Up => cursor = if cursor == 0 { 2 } else { cursor - 1 },
-            .Down => cursor = if cursor == 2 { 0 } else { cursor + 1 },
-            .Char { ch } if ch == 'k' => cursor = if cursor == 0 { 2 } else { cursor - 1 },
-            .Char { ch } if ch == 'j' => cursor = if cursor == 2 { 0 } else { cursor + 1 },
-            .Left => if cursor == 0 && cfg.purge_min_age_days > 1 {
-                cfg.purge_min_age_days -= 1
-                changed = true
-            },
-            .Right => if cursor == 0 && cfg.purge_min_age_days < 365 {
-                cfg.purge_min_age_days += 1
-                changed = true
-            },
-            .Space | .Enter => {
-                if cursor == 0 {
-                    cfg.purge_min_age_days = if cfg.purge_min_age_days == 7 { 14 }
-                        else if cfg.purge_min_age_days == 14 { 30 }
-                        else { 7 }
+        match read_input_or_resize(lay.cols, lay.rows) {
+            .Resize => { first = true; continue },
+            .Key { ev } => match ev {
+                .Up => cursor = if cursor == 0 { 2 } else { cursor - 1 },
+                .Down => cursor = if cursor == 2 { 0 } else { cursor + 1 },
+                .Char { ch } if ch == 'k' => cursor = if cursor == 0 { 2 } else { cursor - 1 },
+                .Char { ch } if ch == 'j' => cursor = if cursor == 2 { 0 } else { cursor + 1 },
+                .Char { ch } if ch == '?' => { tui_help_modal(color)?; first = true },
+                .Left => if cursor == 0 && cfg.purge_min_age_days > 1 { cfg.purge_min_age_days -= 1; changed = true },
+                .Right => if cursor == 0 && cfg.purge_min_age_days < 365 { cfg.purge_min_age_days += 1; changed = true },
+                .Space | .Enter => {
+                    if cursor == 0 { cfg.purge_min_age_days = if cfg.purge_min_age_days == 7 { 14 } else if cfg.purge_min_age_days == 14 { 30 } else { 7 } }
+                    else if cursor == 1 { cfg.default_binary_units = !cfg.default_binary_units }
+                    else { cfg.operation_log_enabled = !cfg.operation_log_enabled }
                     changed = true
-                } else if cursor == 1 {
-                    cfg.default_binary_units = !cfg.default_binary_units
-                    changed = true
-                } else {
-                    cfg.operation_log_enabled = !cfg.operation_log_enabled
-                    changed = true
-                }
+                },
+                .Esc | .CtrlC | .Eof => return,
+                .Char { ch } if ch == 'q' || ch == 'Q' => return,
+                _ => (),
             },
-            .Esc | .CtrlC | .Eof => return,
-            .Char { ch } if ch == 'q' || ch == 'Q' => return,
-            _ => (),
         }
         if changed {
-            let saved_ok: bool = try {
-                save_config(config_dir, cfg)?
-                true
-            } catch {
-                std.sys.IoError { .. } => false,
-                std.json.Bad { .. } => false,
-            }
-            status_msg = if saved_ok {
-                green(color, "✓ Saved configuration")
-            } else {
-                red(color, "✗ Could not save configuration")
-            }
+            let saved_ok: bool = try { save_config(config_dir, cfg)?; true } catch { std.sys.IoError { .. } => false, std.json.Bad { .. } => false }
+            status_msg = if saved_ok { green(color, "✓ Saved configuration") } else { red(color, "✗ Could not save configuration") }
         }
     }
 }
 
-/// Renders the operation history report in non-interactive CLI mode (sanitizing every field).
-pub fn render_history_report(rep: HistoryReport, opts: RenderOpts) -> str {
+pub fn render_history_report(rep: HistoryReport, opts: RenderOpts) -> str { render_history_report_width(rep, opts, 80) }
+
+pub fn render_history_report_width(rep: HistoryReport, opts: RenderOpts, w: u64) -> str {
     let binary: bool = opts.binary
     let color: bool = opts.color
+    let eff_w: u64 = if w < 36 { 36 } else { w }
+    let compact: bool = eff_w < 64
     let out: str = ""
     out.push(bold(color, "Bowie Operation History\n"))
-    out.push(dim(color, "Log: ${sanitize_terminal_text(rep.log_path)}\n\n"))
+    out.push(dim(color, "Log: ${truncate_middle_path(rep.log_path, if eff_w > 8 { eff_w - 6 } else { 28 })}\n\n"))
     if rep.sessions.is_empty() {
         out.push(dim(color, "  No recorded operations yet.\n"))
         return out
     }
     for s in rep.sessions {
-        let cmd_s: str = pad_right(sanitize_terminal_text(s.command), 18)
         let sz_s: str = pad_left(format_bytes(s.total_bytes, binary), 10)
-        out.push("  ${dim(color, sanitize_terminal_text(s.started_at))}  ${cyan(color, cmd_s)}  ${bold(color, sz_s)}  ")
-        out.push("removed:${s.removed} trashed:${s.trashed} dry:${s.dry_run} skipped:${s.skipped} failed:${s.failed}\n")
+        if compact {
+            let ts: str = truncate_visible(sanitize_terminal_text(s.started_at), 16)
+            let cmd_s: str = pad_right(truncate_visible(sanitize_terminal_text(s.command), 12), 12)
+            out.push(" ${dim(color, ts)} ${cyan(color, cmd_s)} ${bold(color, sz_s)}\n")
+        } else {
+            let cmd_s: str = pad_right(sanitize_terminal_text(s.command), 18)
+            out.push("  ${dim(color, sanitize_terminal_text(s.started_at))}  ${cyan(color, cmd_s)}  ${bold(color, sz_s)}  ")
+            out.push("removed:${s.removed} trashed:${s.trashed} dry:${s.dry_run} skipped:${s.skipped} failed:${s.failed}\n")
+        }
     }
     if rep.skipped_corrupt_lines > 0 {
         out.push("\n${yellow(color, "  Note: skipped ${rep.skipped_corrupt_lines} malformed log line(s)")}\n")

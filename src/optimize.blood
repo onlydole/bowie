@@ -157,7 +157,7 @@ pub fn run_optimize_live(
     // 2. Refresh QuickLook thumbnails (macOS) / Fontconfig cache (Linux)
     if want_dns {
         let last_st: str = if !results.is_empty() { results[results.len() - 1].status } else { "done" }
-        prog.record(1, 0, 1, false, "✓ DNS cache refresh · ${last_st}")
+        prog.record(1, 0, 1, false, "✓ DNS cache refresh  ${last_st}")
     }
     if want_caches {
         prog.tick_active(if is_mac { "Resetting QuickLook thumbnail cache..." } else { "Rebuilding fontconfig cache..." })
@@ -212,7 +212,7 @@ pub fn run_optimize_live(
     // 3. APFS local snapshot thinning — NEVER part of `all`; requires explicit `--confirm-snapshots`.
     if want_caches {
         let last_st: str = if !results.is_empty() { results[results.len() - 1].status } else { "done" }
-        prog.record(1, 0, 1, false, "✓ ${if is_mac { "QuickLook cache" } else { "Fontconfig cache" }} · ${last_st}")
+        prog.record(1, 0, 1, false, "✓ ${if is_mac { "QuickLook cache" } else { "Fontconfig cache" }}  ${last_st}")
     }
     if want_purgeable {
         prog.tick_active("Thinning local APFS Time Machine snapshots...")
@@ -289,6 +289,6 @@ pub fn render_optimize_report(rep: OptimizeReport, color: bool) -> str {
             else { red(color, "·") }
         out.push("  ${icon} ${pad_right(r.task, 28)} ${dim(color, sanitize_terminal_text(r.detail))}\n")
     }
-    out.push("\nApplied: ${rep.applied} · Skipped: ${rep.skipped} · Unavailable: ${rep.unavailable}\n")
+    out.push("\nApplied: ${rep.applied}   Skipped: ${rep.skipped}   Unavailable: ${rep.unavailable}\n")
     out
 }

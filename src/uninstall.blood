@@ -58,35 +58,6 @@ pub fn extract_plist_string(xml: str, key: str) -> Option<str> {
     .Some(sanitize_terminal_text(xml[val_start..close_pos].trim()))
 }
 
-/// Reads an `Info.plist` as XML text, converting macOS binary plists (`bplist00`) safely
-/// via bounded `/usr/bin/plutil -convert xml1 -o - <path>`.
-priv fn read_plist_as_xml(plist_path: str) -> str needs { std.sys.Fs, std.sys.Process } {
-    let raw_bytes: Vec<u8> = try { std.sys.Fs.read(plist_path)? } catch {
-        std.sys.IoError { .. } => return "",
-    }
-    if raw_bytes.len() >= 8 && std.bytes.eq(raw_bytes.view_of()[0..8], b"bplist00") {
-        if !(std.os.target() is .MacOs) || !std.sys.allows_native_spawn() {
-            return ""
-        }
-        let cmd: std.sys.Command = std.sys.command("/usr/bin/plutil")
-        std.sys.arg(mut cmd, "-convert")
-        std.sys.arg(mut cmd, "xml1")
-        std.sys.arg(mut cmd, "-o")
-        std.sys.arg(mut cmd, "-")
-        std.sys.arg(mut cmd, "--")
-        std.sys.arg(mut cmd, plist_path)
-        std.sys.timeout(mut cmd, 3_000_000_000u64)
-        let out: std.sys.Output = try { std.sys.Process.run_status(cmd)? } catch {
-            std.sys.IoError { .. } => return "",
-        }
-        if !out.timed_out && (out.status is .Code { code: 0u8 }) {
-            return out.stdout
-        }
-        return ""
-    }
-    std.text.from_utf8_lossy(raw_bytes)
-}
-
 /// Validates that a single derived path component (e.g. app name) cannot escape or collapse
 /// its parent directory (`""`, `"."`, `".."`, or containing `'/'` or control chars).
 priv fn is_safe_leaf_component(name: str) -> bool {
@@ -128,7 +99,37 @@ pub fn discover_installed_apps_cached(
     discover_installed_apps_live(home, ignore_list, measure_sizes, policy, mut cache, mut prog)
 }
 
-/// Live-streaming macOS application discovery with real-time progress bar & `Esc` cancel!
+priv struct PendingAppScan {
+    app_path: str,
+    plist_path: str,
+    entry_name: str,
+    source: str,
+    dev: u64,
+    inode: u64,
+    inode_hi: u64,
+    app_mtime: i64,
+    plist_mtime: i64,
+    xml_text: str,
+    needs_plutil: bool,
+    clean_name: str,
+    bundle_id: str,
+    size: u64,
+}
+
+priv fn build_plutil_cmd(plist_path: str) -> std.sys.Command {
+    let cmd: std.sys.Command = std.sys.command("/usr/bin/plutil")
+    std.sys.arg(mut cmd, "-convert")
+    std.sys.arg(mut cmd, "xml1")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, "-")
+    std.sys.arg(mut cmd, "--")
+    std.sys.arg(mut cmd, plist_path)
+    std.sys.timeout(mut cmd, 3_000_000_000u64)
+    cmd
+}
+
+/// Live-streaming macOS application discovery with parallel `plutil` plist decoding,
+/// parallel `du` bundle sizing waves, mtime caching, and `Esc` cancel!
 pub fn discover_installed_apps_live(
     home: str,
     ignore_list: [str],
@@ -154,7 +155,13 @@ pub fn discover_installed_apps_live(
     }
     prog.set_total(total_bundles)
 
+    let ci: CompiledIgnore = compile_ignore(ignore_list, [])
+    let can_spawn: bool = std.sys.allows_native_spawn()
+    let is_mac: bool = std.os.target() is .MacOs
     let apps: Vec<InstalledApp> = []
+    let pending: Vec<PendingAppScan> = []
+
+    // Phase 1: Instant ScanCache hits + read raw Info.plist headers for cache misses.
     for (src, dir) in search_dirs {
         if prog.cancelled { break }
         let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(dir)? } catch {
@@ -163,8 +170,6 @@ pub fn discover_installed_apps_live(
         for e in entries {
             if prog.cancelled { break }
             if !e.name.ends_with(".app") { continue }
-            prog.tick_active("Inspecting ${e.name}...")
-            if prog.cancelled { break }
             let app_path: str = std.path.join(dir, e.name)
             let plist_path: str = std.path.join(app_path, "Contents/Info.plist")
             let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(app_path)?) } catch {
@@ -179,74 +184,189 @@ pub fn discover_installed_apps_live(
                 .None => 0,
             }
 
-            let clean_name: str = ""
-            let bundle_id: str = ""
-            let sz: u64 = 0
-            let cache_hit: bool = false
             if use_cache && app_mtime != 0 {
                 if cache_lookup_app(mut cache, app_path, app_mtime, plist_mtime, now_secs) is .Some(ce) {
                     if !measure_sizes || ce.size > 0 {
-                        clean_name = ce.name
-                        bundle_id = ce.bundle_id
-                        sz = if measure_sizes { ce.size } else { 0 }
-                        cache_hit = true
+                        let sz: u64 = if measure_sizes { ce.size } else { 0 }
+                        let prot: bool = !bowie.safety.is_valid_bundle_id(ce.bundle_id)
+                            || bowie.safety.is_protected_from_uninstall(ce.bundle_id)
+                        let official: str = bowie.safety.official_uninstaller_vendor(ce.bundle_id, ce.name) ?? ""
+                        prog.record(1, sz, 1, true, "✓ ${ce.name}  ${format_bytes(sz, prog.binary)}")
+                        apps.push(InstalledApp {
+                            name: ce.name,
+                            bundle_id: ce.bundle_id,
+                            path: app_path,
+                            size: sz,
+                            source: src.clone(),
+                            protected: prot,
+                            official_uninstaller: official,
+                            dev: dev_v,
+                            inode: ino_v,
+                            inode_hi: ino_hi_v,
+                        })
+                        continue
                     }
                 }
             }
-            if !cache_hit {
-                let plist_xml: str = read_plist_as_xml(plist_path)
-                bundle_id = extract_plist_string(plist_xml, "CFBundleIdentifier") ?? ""
-                let raw_name: str = extract_plist_string(plist_xml, "CFBundleDisplayName")
-                    ?? extract_plist_string(plist_xml, "CFBundleName")
-                    ?? e.name[0..e.name.len() - 4].clone()
-                clean_name = sanitize_terminal_text(raw_name)
-                sz = if measure_sizes {
-                    measure_tree_cached(
-                        app_path,
-                        ignore_list,
-                        [],
-                        MeasureOpts {
-                            use_cache,
-                            now_secs,
-                            ttl_secs: APP_CACHE_TTL_SECS,
-                        },
-                        mut cache,
-                    ).bytes
-                } else {
-                    0
-                }
-                if use_cache && app_mtime != 0 && (!measure_sizes || sz > 0) {
-                    cache_put_app(mut cache, app_path, AppCacheEntry {
-                        app_mtime_ns: app_mtime,
-                        plist_mtime_ns: plist_mtime,
-                        name: clean_name.clone(),
-                        bundle_id: bundle_id.clone(),
-                        size: sz,
-                        cached_at_secs: now_secs,
-                    })
-                }
-            }
 
-            // Fail closed: missing or malformed bundle IDs count as protected!
-            let prot: bool = !bowie.safety.is_valid_bundle_id(bundle_id)
-                || bowie.safety.is_protected_from_uninstall(bundle_id)
-            let official: str = bowie.safety.official_uninstaller_vendor(bundle_id, clean_name) ?? ""
-            let tag_src: str = if cache_hit { "cached" } else { "scanned" }
-            prog.record(1, sz, 1, cache_hit, "✓ ${clean_name} · ${format_bytes(sz, prog.binary)} (${tag_src})")
-            apps.push(InstalledApp {
-                name: clean_name,
-                bundle_id,
-                path: app_path,
-                size: sz,
+            let raw_bytes: Vec<u8> = (try std.sys.Fs.read(plist_path)).ok() ?? []
+            let is_bplist: bool = raw_bytes.len() >= 8 && std.bytes.eq(raw_bytes.view_of()[0..8], b"bplist00")
+            let xml_text: str = if is_bplist { "" } else { std.text.from_utf8_lossy(raw_bytes) }
+            pending.push(PendingAppScan {
+                app_path,
+                plist_path,
+                entry_name: e.name.clone(),
                 source: src.clone(),
-                protected: prot,
-                official_uninstaller: official,
                 dev: dev_v,
                 inode: ino_v,
                 inode_hi: ino_hi_v,
+                app_mtime,
+                plist_mtime,
+                xml_text,
+                needs_plutil: is_bplist && is_mac && can_spawn,
+                clean_name: "",
+                bundle_id: "",
+                size: 0,
             })
         }
     }
+
+    // Phase 2: Batch binary plist (`bplist00`) conversions in parallel waves of 8!
+    let plutil_idxs: Vec<u64> = []
+    for i in 0..pending.len() {
+        if pending[i].needs_plutil { plutil_idxs.push(i) }
+    }
+    let pw_start: u64 = 0
+    while pw_start < plutil_idxs.len() && !prog.cancelled {
+        let pw_end: u64 = if pw_start + 8 < plutil_idxs.len() { pw_start + 8 } else { plutil_idxs.len() }
+        let cmds: Vec<std.sys.Command> = []
+        for k in pw_start..pw_end {
+            cmds.push(build_plutil_cmd(pending[plutil_idxs[k]].plist_path))
+        }
+        prog.tick_active("Decoding Info.plist (${pw_end}/${plutil_idxs.len()})...")
+        if prog.cancelled { break }
+        let bout: Vec<std.sys.BytesOutput> = try { std.sys.run_capture_batch(cmds, 8)? } catch {
+            std.sys.IoError { .. } => [],
+        }
+        for j in 0..(pw_end - pw_start) {
+            let p_idx: u64 = plutil_idxs[pw_start + j]
+            if j < bout.len() {
+                let b: std.sys.BytesOutput = bout[j]
+                if !b.timed_out && (b.status is .Code { code: 0u8 }) {
+                    pending[p_idx].xml_text = std.text.from_utf8_lossy(b.stdout.view_of())
+                }
+            }
+        }
+        pw_start = pw_end
+    }
+
+    // Parse names and bundle IDs for all pending apps.
+    let du_idxs: Vec<u64> = []
+    for i in 0..pending.len() {
+        let xml: str = pending[i].xml_text.clone()
+        let bid: str = extract_plist_string(xml, "CFBundleIdentifier") ?? ""
+        let en: str = pending[i].entry_name.clone()
+        let fallback_name: str = if en.len() > 4 { en[0..en.len() - 4].clone() } else { en }
+        let raw_name: str = extract_plist_string(xml, "CFBundleDisplayName")
+            ?? extract_plist_string(xml, "CFBundleName")
+            ?? fallback_name
+        pending[i].bundle_id = bid
+        pending[i].clean_name = sanitize_terminal_text(raw_name)
+        if measure_sizes && can_spawn && narrow_compiled_ignore(ci, pending[i].app_path).empty {
+            du_idxs.push(i)
+        }
+    }
+
+    // Phase 3: Batch `.app` bundle sizing in parallel waves of 8 via `du -skPx` on real hosts!
+    let du_done: Vec<bool> = []
+    for _ in 0..pending.len() { du_done.push(false) }
+    let dw_start: u64 = 0
+    while dw_start < du_idxs.len() && !prog.cancelled {
+        let dw_end: u64 = if dw_start + 8 < du_idxs.len() { dw_start + 8 } else { du_idxs.len() }
+        let cmds: Vec<std.sys.Command> = []
+        let preview: str = ""
+        for k in dw_start..dw_end {
+            let p_idx: u64 = du_idxs[k]
+            cmds.push(build_du_cmd_timeout(pending[p_idx].app_path, 6_000_000_000u64))
+            if preview.is_empty() { preview = pending[p_idx].clean_name.clone() }
+            else if k < dw_start + 2 { preview.push(", ${pending[p_idx].clean_name}") }
+        }
+        if dw_end - dw_start > 2 { preview.push(" +${dw_end - dw_start - 2}") }
+        prog.tick_active("Sizing ${preview}...")
+        if prog.cancelled { break }
+        let bout: Vec<std.sys.BytesOutput> = try { std.sys.run_capture_batch(cmds, 8)? } catch {
+            std.sys.IoError { .. } => [],
+        }
+        for j in 0..(dw_end - dw_start) {
+            let p_idx: u64 = du_idxs[dw_start + j]
+            if j < bout.len() {
+                let b: std.sys.BytesOutput = bout[j]
+                let s_out: str = std.text.from_utf8_lossy(b.stdout.view_of())
+                if parse_du_kb(s_out) is .Some(kb) {
+                    pending[p_idx].size = std.u64.saturating_mul(kb, 1024)
+                    du_done[p_idx] = true
+                }
+            }
+        }
+        dw_start = dw_end
+    }
+
+    // Finalize all pending apps (falling back to pure-Blood tree walk in MemFs or when ignored).
+    for i in 0..pending.len() {
+        if prog.cancelled { break }
+        let p_path: str = pending[i].app_path.clone()
+        let p_name: str = pending[i].clean_name.clone()
+        let p_bid: str = pending[i].bundle_id.clone()
+        let p_src: str = pending[i].source.clone()
+        let p_dev: u64 = pending[i].dev
+        let p_ino: u64 = pending[i].inode
+        let p_inohi: u64 = pending[i].inode_hi
+        let p_amt: i64 = pending[i].app_mtime
+        let p_pmt: i64 = pending[i].plist_mtime
+        let sz: u64 = pending[i].size
+        if measure_sizes && !du_done[i] {
+            prog.tick_active("Inspecting ${p_name}")
+            if prog.cancelled { break }
+            sz = measure_tree_cached(
+                p_path,
+                ignore_list,
+                [],
+                MeasureOpts {
+                    use_cache,
+                    now_secs,
+                    ttl_secs: APP_CACHE_TTL_SECS,
+                },
+                mut cache,
+            ).bytes
+        }
+        if use_cache && p_amt != 0 && (!measure_sizes || sz > 0) {
+            cache_put_app(mut cache, p_path, AppCacheEntry {
+                app_mtime_ns: p_amt,
+                plist_mtime_ns: p_pmt,
+                name: p_name.clone(),
+                bundle_id: p_bid.clone(),
+                size: sz,
+                cached_at_secs: now_secs,
+            })
+        }
+        let prot: bool = !bowie.safety.is_valid_bundle_id(p_bid)
+            || bowie.safety.is_protected_from_uninstall(p_bid)
+        let official: str = bowie.safety.official_uninstaller_vendor(p_bid, p_name) ?? ""
+        prog.record(1, sz, 1, false, "✓ ${p_name}  ${format_bytes(sz, prog.binary)}")
+        apps.push(InstalledApp {
+            name: p_name,
+            bundle_id: p_bid,
+            path: p_path,
+            size: sz,
+            source: p_src,
+            protected: prot,
+            official_uninstaller: official,
+            dev: p_dev,
+            inode: p_ino,
+            inode_hi: p_inohi,
+        })
+    }
+
     apps.sort_by { a, b => b.size.cmp(a.size) }
     apps
 }
@@ -410,7 +530,11 @@ pub fn execute_uninstall_live(
         let p: str = plan.app_files[i].clone()
         let is_bundle: bool = i == 0
         prog.tick_active("Processing ${path_basename(p)}...")
-        let est: u64 = measure_tree(p, ignore_list, 0).bytes
+        let est: u64 = if is_bundle && plan.app.size > 0 {
+            plan.app.size
+        } else {
+            measure_tree(p, ignore_list, 0).bytes
+        }
         let validated: bowie.safety.ValidatedPath = try {
             bowie.safety.validate_path(p, ignore_list)?
         } catch {
@@ -446,7 +570,7 @@ pub fn execute_uninstall_live(
                 logger.record(o.action, o.path, est, o.dest, "uninstall:${plan.app.name}")
                 removed_count += 1
                 total_bytes_freed = std.u64.saturating_add(total_bytes_freed, est)
-                prog.record(1, est, 1, false, "✓ ${path_basename(p)} · ${format_bytes(est, prog.binary)} ${o.action}")
+                prog.record(1, est, 1, false, "✓ ${path_basename(p)}  ${format_bytes(est, prog.binary)}")
                 results.push(CleanExecItem {
                     category: "Uninstall",
                     label: path_basename(p),
@@ -458,7 +582,7 @@ pub fn execute_uninstall_live(
             .Err(err_msg) => {
                 logger.record("FAILED", p, 0, "", err_msg)
                 failed_count += 1
-                prog.record(1, 0, 0, false, "✗ ${path_basename(p)} · ${err_msg}")
+                prog.record(1, 0, 0, false, "✗ ${path_basename(p)}  ${err_msg}")
                 results.push(CleanExecItem {
                     category: "Uninstall",
                     label: path_basename(p),
